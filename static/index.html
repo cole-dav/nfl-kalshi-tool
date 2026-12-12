@@ -475,6 +475,13 @@ button.bb-side:hover{outline:1px solid var(--faint)}
 .wk-chip b{color:var(--on);font-weight:600;cursor:pointer}
 .wk-chip b:hover{color:var(--amber)}
 .wk-chip span{color:var(--dim)}
+.wk-gs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.wk-gs-team{border:1px solid var(--row-rule);background:var(--bg);padding:6px 8px;font-size:11.5px;line-height:1.45;min-width:0}
+.wk-gs-hd{display:flex;align-items:center;gap:6px;font-weight:600;color:var(--on);margin-bottom:3px}
+.wk-gs-hd .pts{margin-left:auto;font-size:10.5px;font-weight:400;color:var(--muted)}
+.wk-gs-row{display:grid;grid-template-columns:30px minmax(0,1fr);gap:6px;color:var(--label)}
+.wk-gs-row > b{font-size:9.5px;letter-spacing:0.08em;color:var(--dim);font-weight:600;padding-top:2px}
+@container week (max-width: 700px){ .wk-gs{grid-template-columns:minmax(0,1fr)} }
 .wk-mus{display:grid;grid-template-columns:minmax(0,max-content) minmax(0,1fr);gap:3px 10px;font-size:11.5px}
 .wk-mus .t{color:var(--on);font-weight:500}
 .wk-mus .n{color:var(--muted)}
@@ -5248,6 +5255,20 @@ function wkBetHtml(b, ev, i, model) {
   </div>`;
 }
 
+// The writer's game script: per team, how its offense attacks and its defense
+// holds up, with a projected score next to the market's implied points.
+function wkGameScriptHtml(p) {
+  const gs = p.game_script || [];
+  if (!gs.length) return '';
+  const imp = p.implied_points || {};
+  return `<div class="wk-sec mono">GAME SCRIPT</div><div class="wk-gs">${gs.map(t => `<div class="wk-gs-team">
+      <div class="wk-gs-hd">${teamLogo(t.team, 14)}${escapeHtml(t.team)}
+        <span class="pts mono">PROJ <b style="color:var(--on)">${t.projected_points != null ? Number(t.projected_points).toFixed(1) : '--'}</b>${imp[t.team] != null ? ` · IMPLIED ${Number(imp[t.team]).toFixed(1)}` : ''}</span></div>
+      <div class="wk-gs-row"><b class="mono">OFF</b><span>${mdInline(t.offense || '')}</span></div>
+      <div class="wk-gs-row"><b class="mono">DEF</b><span>${mdInline(t.defense || '')}</span></div>
+    </div>`).join('')}</div>`;
+}
+
 function wkPostHtml(p, game, canWrite, model) {
   const busy = state.week.writing.includes(p.event_ticker);
   const conf = p.confidence || 'low';
@@ -5261,6 +5282,7 @@ function wkPostHtml(p, game, canWrite, model) {
     <div class="wk-pb">
       <div class="wk-hl">${escapeHtml(p.headline)}</div>
       <div class="wk-wu">${mdHtml(p.writeup)}</div>
+      ${wkGameScriptHtml(p)}
       ${(p.key_injuries || []).length ? `<div class="wk-sec mono">KEY INJURIES</div>
         <div class="wk-chips">${p.key_injuries.map(k => `<span class="wk-chip">${teamLogo(k.team, 14)}<b data-open-player="${escapeHtml(k.player)}">${escapeHtml(k.player)}</b><span>${escapeHtml(k.impact)}</span></span>`).join('')}</div>` : ''}
       ${(p.key_matchups || []).length ? `<div class="wk-sec mono">KEY MATCHUPS</div>

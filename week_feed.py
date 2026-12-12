@@ -2,12 +2,14 @@
 Week overview tab: an engine-written preview feed (one post per game) and the
 week's notable injuries league-wide, best players (Madden OVR) first.
 
-Posts are written by Claude driving the quant engine: the game's lines,
-injuries (with OVR), depth-chart matchups, tendency reads, the engine's top
-edges, both teams' scouting notebooks and recent review lessons
+Posts are written by Claude driving the quant engine: the game's lines and
+implied team points, injuries, both teams' production profiles
+(advanced_metrics.py: yards over expected, EPA, drive and play-calling
+tendencies, NGS key players), tendency reads, the engine's top edges, both
+teams' scouting notebooks and recent review lessons
 (game_review.py) are handed over up front; the model can price more legs with
-the engine tools, then must call publish_preview with the assumptions its bets
-depend on (checked against the play-by-play after the game). A bet needs an
+the engine tools, then must call publish_preview with a game script for each
+offense and defense and the assumptions its bets depend on (checked against the play-by-play after the game). A bet needs an
 engine edge and a football reason that agree; passing is allowed. Every
 recommended bet is re-priced server-side (engine_agent._price_proposal) before
 it's saved, so the numbers on a post always come from the engine, never the
@@ -37,6 +39,7 @@ import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
+import advanced_metrics as am
 import bet_ledger as bl
 import engine_agent as ea
 import game_review as gr
@@ -47,7 +50,8 @@ MODEL = "claude-opus-5-5"
 EFFORT = "medium"
 # Bump when the writer prompt changes meaningfully; results split by it.
 # 1: engine-led picks (to 2026-11-11). 2: edge + football case, may pass, assumptions, notebooks.
-PROMPT_VERSION = 2
+# 3: production metrics (over expected, EPA, tendencies) replace Madden matchups; game script per team.
+PROMPT_VERSION = 3
 MAX_TOKENS = 16000
 MAX_TOOL_ITERS = 10
 FEED_PATH = os.path.join(os.path.dirname(__file__), "data", "feed", "posts.json")
@@ -265,7 +269,9 @@ def grades(week: int | None = None) -> dict:
                                 key=lambda r: (-r["n"], r["family"])),
             "assumptions": checks, "reasoning": reasoning, "games": games, "bets": slim,
             "prompt_versions": {"1": "Engine-led: bet the engine's top edge, story written around it",
-                                "2": "Edge + football case must agree, may pass, assumptions, team notebooks"}}
+                                "2": "Edge + football case must agree, may pass, assumptions, team notebooks",
+                                "3": "v2 built on production metrics (over expected, EPA, tendencies), "
+                                     "Madden only for injuries, game script per team"}}
 
 
 # -- game context handed to the model -------------------------------------------------------
@@ -276,16 +282,23 @@ def _quote(q: dict | None) -> dict | None:
     return {k: q.get(k) for k in ("ticker", "team", "line", "yes_bid", "yes_ask", "implied_prob_yes") if q.get(k) is not None}
 
 
-def _player(slot: list[dict]) -> str | None:
-    if not slot:
+def _implied(detail: dict) -> dict | None:
+    """Points per team implied by the Kalshi spread + total."""
+    sp, tot = detail.get("spread"), detail.get("total")
+    if not sp or not tot or sp.get("line") is None or tot.get("line") is None:
         return None
-    p = slot[0]
-    m = p.get("madden") or {}
-    return f"{p.get('full_name')} ({m.get('ovr') or '?'})"
+    fav = sp.get("team") or sp.get("team_code")
+    if fav not in (detail["away"], detail["home"]):
+        return None
+    dog = detail["home"] if fav == detail["away"] else detail["away"]
+    m, t = float(sp["line"]), float(tot["line"])
+    return {fav: round((t + m) / 2, 1), dog: round((t - m) / 2, 1)}
 
 
 def game_context(detail: dict) -> dict:
-    """Compact, model-facing summary of build_game_detail output."""
+    """Compact, model-facing summary of build_game_detail output plus both
+    teams' production profiles. Madden ratings only ride along on the injury
+    list (how much a missing player matters), not as matchup evidence."""
     away, home = detail["away"], detail["home"]
     ctx = {
         "event": detail.get("event_ticker"), "matchup": f"{away} @ {home}", "kickoff": detail.get("kickoff"),
@@ -293,24 +306,21 @@ def game_context(detail: dict) -> dict:
         "lines": {"moneyline": {s: _quote(q) for s, q in (detail.get("moneyline") or {}).items()},
                   "spread": _quote(detail.get("spread")), "total": _quote(detail.get("total")),
                   "team_totals": {s: _quote(q) for s, q in (detail.get("team_totals") or {}).items()}},
-        "injuries": {}, "matchups": [], "tendency_reads": [],
+        "implied_points": _implied(detail),
+        "injuries": {}, "tendency_reads": [],
     }
+    try:
+        ctx["team_profiles"] = am.matchup_profile(nd.kalshi_to_nflverse_team(away), nd.kalshi_to_nflverse_team(home))
+    except Exception as e:
+        traceback.print_exc()
+        ctx["team_profiles"] = {"error": str(e)}
     for side, team in (("away", away), ("home", home)):
         rows = [r for r in (detail.get("injuries") or {}).get(side) or [] if _injury_kind(r)]
         ctx["injuries"][team] = [
-            {"player": r["full_name"], "pos": r.get("position"), "ovr": r.get("ovr"),
+            {"player": r["full_name"], "pos": r.get("position"), "madden_ovr": r.get("ovr"),
              "game_status": r.get("report_status"), "practice": r.get("practice_status"),
              "injury": r.get("report_primary_injury") or r.get("practice_primary_injury")}
             for r in rows[:14]]
-    for m in detail.get("matchups") or []:
-        rows = [r for r in m.get("rows") or [] if r.get("edge") is not None]
-        rows.sort(key=lambda r: -abs(r["edge"]))
-        ctx["matchups"].append({
-            "offense": m["offense_team"], "defense": m["defense_team"], "scheme": m.get("scheme"),
-            "unit_ovr_edges": [{k: s.get(k) for k in ("unit", "off_avg", "def_avg", "edge")} for s in m.get("summary") or []],
-            "biggest_ovr_gaps": [{"slot": f"{r['off_pos']} vs {r['def_pos']}", "offense": _player(r["offense"]),
-                                  "defense": _player(r["defense"]), "ovr_edge": r["edge"]} for r in rows[:6]],
-        })
     td = detail.get("tendencies") or {}
     for s in td.get("sides") or []:
         ctx["tendency_reads"] += [r.get("text") for r in s.get("reads") or [] if r.get("text")][:6]
@@ -348,8 +358,20 @@ PUBLISH_TOOL = ea._tool(
         "headline": {"type": "string", "description": "Punchy one-line headline, under 80 characters."},
         "lean": {"type": "string", "description": "The side you like in a few words, e.g. 'NYG -2.5' or 'Under 41.5'."},
         "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
-        "writeup": {"type": "string", "description": "Markdown, 120-220 words: injuries that matter, the key "
-                                                     "matchups, how the game script likely goes, and why."},
+        "writeup": {"type": "string", "description": "Markdown, 120-220 words: the injuries that matter, the "
+                                                     "matchups the numbers point to, how the game likely unfolds, and why."},
+        "game_script": {"type": "array", "description": "Exactly two entries, away team first.", "items": {
+            "type": "object",
+            "properties": {
+                "team": {"type": "string", "description": "Kalshi team code."},
+                "projected_points": {"type": "number"},
+                "offense": {"type": "string", "description": "1-2 sentences: how this offense attacks this defense "
+                                                             "(run/pass mix, pace, who gets the volume, where it "
+                                                             "succeeds or stalls), with the numbers behind it."},
+                "defense": {"type": "string", "description": "1-2 sentences: what this defense takes away from the "
+                                                             "opposing offense and what it gives up, with numbers."},
+            },
+            "required": ["team", "projected_points", "offense", "defense"], "additionalProperties": False}},
         "key_injuries": {"type": "array", "items": {
             "type": "object",
             "properties": {"team": {"type": "string"}, "player": {"type": "string"},
@@ -357,7 +379,7 @@ PUBLISH_TOOL = ea._tool(
             "required": ["team", "player", "impact"], "additionalProperties": False}},
         "key_matchups": {"type": "array", "items": {
             "type": "object",
-            "properties": {"title": {"type": "string", "description": "e.g. 'NYG edge rush vs WAS RT'"},
+            "properties": {"title": {"type": "string", "description": "e.g. 'NYG pass rush vs WAS protection'"},
                            "note": {"type": "string"}},
             "required": ["title", "note"], "additionalProperties": False}},
         "assumptions": {"type": "array", "description": "2-5 specific, checkable claims your lean and bets depend on.",
@@ -370,7 +392,8 @@ PUBLISH_TOOL = ea._tool(
         "bets": {"type": "array", "items": _BET, "description": "0-3 bets. Empty is fine: say why in pass_reason."},
         "pass_reason": {"type": "string", "description": "If bets is empty, why; otherwise ''."},
     },
-    ["headline", "lean", "confidence", "writeup", "key_injuries", "key_matchups", "assumptions", "bets", "pass_reason"],
+    ["headline", "lean", "confidence", "writeup", "game_script", "key_injuries", "key_matchups", "assumptions",
+     "bets", "pass_reason"],
 )
 
 def _writer_tool(t: dict) -> dict:
@@ -386,7 +409,12 @@ WRITER_TOOLS = [_writer_tool(t) for t in ea.TOOLS
 
 SYSTEM_PROMPT = """You write the game previews in the weekly feed of an NFL research tool for Kalshi prediction markets. Readers are bettors who want a sharp, honest take on each game and only the bets that hold up.
 
-Each request gives you one game's context: Kalshi lines, both injury reports with Madden OVR ratings (higher = better player; an absent 85+ starter matters, a backup's absence usually doesn't), depth-chart matchups with OVR gaps (positive ovr_edge favors the offense), tendency reads, the engine's top edges, a scouting notebook on each team written by the post-game reviewer after earlier games, and recent lessons from reviews of past previews.
+Each request gives you one game's context:
+- Kalshi lines, including team totals, and implied_points (each team's points implied by the spread and total).
+- team_profiles: each team's offense and defense from play-by-play and Next Gen Stats, with league rank (1 = best of 32, or highest for pure tendencies like pass rate) and league average. Early-season rates are regressed toward last season. Offense: pass_yds_oe_per_att (passing yards over expected per attempt), cpoe, yac_oe, rush_yds_oe_per_att, EPA per play and per rush, success and explosive rates, sack rate, 3-and-out, 3rd-down and TD-drive rates, red-zone trips and TD %, points by half, and play calling (neutral pass rate, pass rate over expected, first-15 pass rate, pass rate leading/trailing, pace, target shares, aDOT, deep rate). Defense: the same allowed, including passing yards over expected and CPOE allowed, and EPA per target allowed to WR/TE/RB.
+- key_players_ngs: each team's QBs, backs and top targets (CPOE, time to throw, rush yards over expected, stacked-box rate, separation, YAC over expected, air-yard share). These are season numbers: check the injury report before treating a player as active.
+- Both injury reports. madden_ovr is there only as a rough guide to how much a missing player matters (an absent 85+ starter usually matters, a backup usually doesn't).
+- Tendency reads, the engine's top edges, a scouting notebook on each team written by the post-game reviewer after earlier games, and recent lessons from reviews of past previews.
 
 What the engine is, and isn't
 - Its game-line fair values (moneyline, spread, total, team totals) come from a margin/total distribution fitted to Kalshi's own moneyline, spread and total prices, lightly blended toward the sportsbook line. It knows nothing about injuries, matchups or weather. An engine edge on a game line means that one Kalshi market disagrees with the rest of the game's markets. Sometimes that's real, often it's a stale or thin quote (check volume).
@@ -394,7 +422,8 @@ What the engine is, and isn't
 - So the engine prices; it doesn't scout. The football case is yours.
 
 How to work
-- Build your own read first: which injuries actually change the game (who's out, who replaces them), the two or three matchups with real leverage, how the notebooks say these teams play, and the likely game script. Then look at the edges.
+- Build your own read first, from production: how each offense's efficiency, over-expected numbers and play calling meet the opposing defense's (e.g. a top-5 offense in passing yards over expected against a bottom-10 defense in passing yards over expected allowed), which injuries actually change that (who's out, who replaces them), how the notebooks say these teams play, and how the implied team totals compare with what the numbers suggest. Cite numbers with their ranks. Don't argue matchups from Madden ratings.
+- Then write the game script: for each team, how its offense attacks this defense (run/pass mix, pace, who gets the volume, where it succeeds or stalls) and what its defense takes away and gives up, plus a projected point total. Keep the lean, the bets and the assumptions consistent with it. Then look at the edges.
 - A bet needs both: an engine edge of ~2c or more on a market with real volume, and a football reason that points the same way. If your read argues against an edge, don't bet it. Don't write a narrative to justify a bet you'd make anyway.
 - Passing is a fine outcome. If nothing passes both tests, leave bets empty, set confidence low, and say why in pass_reason.
 - Use price_market / price_parlay / build_ladder to check legs before recommending them; get_game_context adds weather. Only use market tickers that appear in the context or in tool results. Kalshi combos allow at most one game-level leg (ML, spread, total, team total) per game.
@@ -584,6 +613,7 @@ def _build_post(event_ticker: str, detail: dict, inp: dict, slip: dict) -> dict:
         "created_at": ea._iso(time.time()),
         "headline": inp.get("headline") or "", "lean": inp.get("lean") or "",
         "confidence": inp.get("confidence") or "low", "writeup": inp.get("writeup") or "",
+        "game_script": inp.get("game_script") or [], "implied_points": _implied(detail),
         "key_injuries": inp.get("key_injuries") or [], "key_matchups": inp.get("key_matchups") or [],
         "assumptions": inp.get("assumptions") or [], "bets": bets,
         "pass_reason": (inp.get("pass_reason") or "").strip() if not bets else "",

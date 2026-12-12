@@ -33,6 +33,8 @@ PUBLISH = {
     "headline": "Thomas walls off Oweh", "lean": "NYG -2.5", "confidence": "medium",
     "writeup": "**NYG** win the trenches.", "key_injuries": [{"team": "WAS", "player": "Laremy Tunsil", "impact": "LT out"}],
     "key_matchups": [{"title": "NYG LT vs WAS edge", "note": "+15 OVR"}],
+    "game_script": [{"team": "WAS", "projected_points": 17.5, "offense": "short game", "defense": "bends"},
+                    {"team": "NYG", "projected_points": 23.0, "offense": "runs right", "defense": "pressure"}],
     "bets": [{"title": "NYG -2.5", "kind": "single", "rationale": "trenches", "legs": [{"market_ticker": SPREAD, "side": "yes"}]}],
 }
 
@@ -50,6 +52,9 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(ss, "price_legs", fake_price_legs)
     monkeypatch.setattr(wo, "build_game_detail", lambda ev: dict(DETAIL))
     monkeypatch.setattr(wf, "_edges", lambda ev: [])
+    import advanced_metrics as am
+    monkeypatch.setattr(am, "matchup_profile", lambda a, h: {"WAS": {"offense": {"cpoe": {"value": -2.0, "rank": 28}}},
+                                                             "NYG": {"defense": {}}})
     monkeypatch.setattr(wf, "_schedule", lambda a, h: (10, "2026-11-13T01:15:00+00:00"))
 
 
@@ -162,3 +167,19 @@ def test_write_ab_runs_models_independently_and_promotes():
     assert wf._load()[EVENT]["headline"] == "Sonnet take"
     with pytest.raises(ea.EngineError):
         wf.promote(EVENT, "claude-opus-5-5")
+
+
+def test_context_is_production_led_and_post_keeps_game_script():
+    detail = {**DETAIL, "event_ticker": EVENT, "total": {"ticker": "T", "line": 41.5},
+              "matchups": [{"rows": [{"edge": 15}]}]}
+    ctx = wf.game_context(detail)
+    assert ctx["team_profiles"]["WAS"]["offense"]["cpoe"]["rank"] == 28
+    assert ctx["implied_points"] == {"NYG": 22.0, "WAS": 19.5}
+    assert "matchups" not in ctx                                   # no Madden OVR gaps any more
+    assert ctx["injuries"]["WAS"][0]["madden_ovr"] == 94
+    post = wf._build_post(EVENT, detail, PUBLISH, ea.normalize_slip({}))
+    assert post["prompt_version"] == 3 and post["implied_points"]["NYG"] == 22.0
+    assert [t["team"] for t in post["game_script"]] == ["WAS", "NYG"]
+    names = set(wf.PUBLISH_TOOL["input_schema"]["properties"]["game_script"]["items"]["properties"])
+    assert names == {"team", "projected_points", "offense", "defense"}
+    assert "game_script" in wf.PUBLISH_TOOL["input_schema"]["required"]
