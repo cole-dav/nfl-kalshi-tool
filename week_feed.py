@@ -567,6 +567,8 @@ def write_ab(event_ticker: str, models: list[str], client=None, effort: str = EF
 
     with ThreadPoolExecutor(max_workers=len(models)) as pool:
         out = dict(pool.map(one, models))
+    if all(p.get("error") for p in out.values()):
+        return out  # nothing to compare; don't replace an earlier A/B with error cards
     with _lock:
         ab = _load(AB_PATH)
         ab[event_ticker] = {"models": models, "variants": out}

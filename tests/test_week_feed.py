@@ -183,3 +183,10 @@ def test_context_is_production_led_and_post_keeps_game_script():
     names = set(wf.PUBLISH_TOOL["input_schema"]["properties"]["game_script"]["items"]["properties"])
     assert names == {"team", "projected_points", "offense", "defense"}
     assert "game_script" in wf.PUBLISH_TOOL["input_schema"]["required"]
+
+
+def test_write_ab_all_failed_saves_nothing():
+    msgs = PerModelMessages({m: [SimpleNamespace(stop_reason="end_turn", model=m, usage=None, content=[text("no")])]
+                             for m in ("claude-sonnet-5-5", "claude-opus-5-5")})
+    out = wf.write_ab(EVENT, ["claude-sonnet-5-5", "claude-opus-5-5"], client=SimpleNamespace(beta=SimpleNamespace(messages=msgs)))
+    assert all("error" in p for p in out.values()) and not wf._load(wf.AB_PATH)
