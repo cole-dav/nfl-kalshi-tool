@@ -243,7 +243,8 @@ def grades(week: int | None = None) -> dict:
     for b in bets:
         by_model.setdefault(((b.get("model") or "?"), b["prompt_version"]), []).append(b)
         by_family.setdefault(b["family"], []).append(b)
-    post_model = {b["post_id"]: (b.get("model"), b["prompt_version"]) for b in ledger}
+    # every week's bets, not just this one's, so use the fallback for pre-field bets
+    post_model = {b["post_id"]: (b.get("model"), _prompt_version(b)) for b in ledger}
     for src in (_load(), *(e["variants"] for e in _load(AB_PATH).values())):
         for p in src.values():
             if p.get("post_id") and not p.get("error"):

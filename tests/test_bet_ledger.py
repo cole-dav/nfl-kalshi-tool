@@ -123,3 +123,21 @@ def test_no_kalshi_calls_before_a_game_can_be_over():
     kick = datetime(2026, 11, 13, 1, 15, tzinfo=timezone.utc)
     bl.grade_due(kick + timedelta(hours=1), idx)
     assert bl._load()["p1:0"]["game_end"] is None
+
+
+def test_grades_any_week_with_bets_recorded_before_prompt_version(monkeypatch, tmp_path):
+    import game_review as gr
+    import week_feed as wf
+    monkeypatch.setattr(wf, "FEED_PATH", str(tmp_path / "posts.json"))
+    monkeypatch.setattr(wf, "AB_PATH", str(tmp_path / "ab.json"))
+    monkeypatch.setattr(gr, "REVIEWS_PATH", str(tmp_path / "reviews.json"))
+    monkeypatch.setattr(gr, "AUDIT_DIR", str(tmp_path / "audits"))
+    bl.record(post(), "live")
+    led = bl._load()
+    for b in led.values():
+        b.pop("prompt_version", None)      # recorded before the field existed
+    bl._save(led)
+    # another week still maps every ledger post to a model and prompt version
+    assert wf.grades(11)["overall"]["n"] == 0
+    g = wf.grades(10)
+    assert g["overall"]["n"] == 4 and {r["prompt_version"] for r in g["by_model"]} == {1}
