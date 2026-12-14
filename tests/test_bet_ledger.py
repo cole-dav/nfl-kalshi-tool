@@ -141,3 +141,27 @@ def test_grades_any_week_with_bets_recorded_before_prompt_version(monkeypatch, t
     assert wf.grades(11)["overall"]["n"] == 0
     g = wf.grades(10)
     assert g["overall"]["n"] == 4 and {r["prompt_version"] for r in g["by_model"]} == {1}
+
+
+def test_due_previews_picks_games_kicking_off_within_a_day(monkeypatch, tmp_path):
+    import week_feed as wf
+    monkeypatch.setattr(wf, "FEED_PATH", str(tmp_path / "posts.json"))
+    wf.save_post({"event_ticker": "KXNFLGAME-HAVE", "away": "DAL", "home": "PHI"})
+    kickoffs = {("WAS", "NYG"): ("2026-11-12", "20:15"),   # Thursday night, 23h out: due
+                ("DAL", "PHI"): ("2026-11-12", "20:15"),   # due, but already has a post
+                ("KC", "BUF"): ("2026-11-15", "13:00"),    # Sunday, days out
+                ("SF", "LA"): ("2026-11-11", "16:00")}     # already kicked off
+    monkeypatch.setattr(wf.nd, "kalshi_to_nflverse_team", lambda t: t)
+    monkeypatch.setattr(wf.nd, "find_upcoming_game", lambda a, h: (lambda d: d and {"gameday": d[0], "gametime": d[1], "week": 10})(kickoffs.get((a, h))))
+    games = [{"event_ticker": "KXNFLGAME-" + a + h, "away": a, "home": h} for a, h in kickoffs]
+    games[1]["event_ticker"] = "KXNFLGAME-HAVE"
+    now = datetime(2026, 11, 12, 2, 30, tzinfo=timezone.utc)      # Wed 9:30pm ET
+    assert wf.due_previews(now, games) == ["KXNFLGAME-WASNYG"]
+    assert wf.due_previews(now + timedelta(days=3), games) == ["KXNFLGAME-KCBUF"]
+
+
+def test_generate_loop_is_off_unless_enabled(monkeypatch):
+    import week_feed as wf
+    monkeypatch.delenv("FEED_AUTO_GENERATE", raising=False)
+    monkeypatch.setattr(wf.time, "sleep", lambda s: (_ for _ in ()).throw(AssertionError("loop ran")))
+    assert wf.generate_loop() is None

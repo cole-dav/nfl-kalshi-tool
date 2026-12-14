@@ -367,7 +367,7 @@ REVIEW_TOOLS = [QUERY_TOOL, PUBLISH_REVIEW]
 
 REVIEW_PROMPT = """You review finished NFL games for the weekly feed of an NFL research tool for Kalshi prediction markets, and you keep a scouting notebook on every team. The previews you review were written before kickoff by models using the tool's quant engine; your reviews and notebooks are what they read before writing next week's previews, so the point is to make them smarter over time.
 
-You get: the final score and closing line, play-by-play facts for both offenses (splits, run direction, neutral-script pass rate, drive results, red zone, players, the biggest plays by win probability), each team's season game log, the current notebook for both teams, and, if the feed previewed this game, each preview: its write-up, the numbered assumptions it said its bets depended on, a summary of its reasoning, the engine tool calls it made, and its bets with graded results.
+You get: the final score and closing line, play-by-play facts for both offenses (splits, run direction, neutral-script pass rate, drive results, red zone, players, the biggest plays by win probability), each team's season game log, conditions_game_log (each team's games with opponent defensive/offensive ranks, both starting QBs and weather, this game included), the current notebook for both teams, and, if the feed previewed this game, each preview: its write-up, the numbered assumptions it said its bets depended on, a summary of its reasoning, the engine tool calls it made, and its bets with graded results.
 
 About the engine: its game-line fair values are fitted only to Kalshi's own moneyline/spread/total prices (plus a small blend toward the sportsbook line). It knows nothing about injuries or matchups. An engine "edge" means one Kalshi market disagrees with the others, often a thin one. Judge it that way.
 
@@ -376,7 +376,7 @@ What to do
 2. Review each preview's reasoning. Separate process from outcome: a sound bet that lost to a tipped interception is not a mistake; a bet that won for reasons the preview never considered is not skill. Name over-reliance on the engine's edge, narratives that argued against the bet, ignored injuries, or reads that were right.
 3. Engine review: was the edge real, given the result and what the play-by-play shows about why?
 4. Lessons: 0-3 short lessons that generalize to future games (not recaps). Skip if nothing generalizes.
-5. Rewrite both teams' notebooks, merging the current notes with this game. Keep each under ~250 words with these sections: **Identity**, **Offense**, **Defense**, **Personnel**, **Trends to watch**, **Betting notes**. Tag new observations with the week, e.g. "(W10)". One game is a data point, not a trend: say how established each item is, and confirm, weaken or drop older items as the evidence says. If a team has no notebook yet, start one from this game and its season log.
+5. Rewrite both teams' notebooks, merging the current notes with this game. Keep each under ~250 words with these sections: **Identity**, **Offense**, **Defense**, **Personnel**, **Trends to watch**, **Betting notes**. Tag new observations with the week, e.g. "(W10)". One game is a data point, not a trend: say how established each item is, and confirm, weaken or drop older items as the evidence says. Football is matchup-dependent, so only call something a trend across comparable games (same starting QB, similar opponents, normal weather). If this game was played in rain, snow or wind, with a backup or new QB, or against an opponent far off the team's usual class, say so where you note it and don't let it override what comparable games show. Note how each team adjusted at halftime when the halves differ sharply. If a team has no notebook yet, start one from this game and its season log.
 
 Results against the spread and total (line, ats, ou) are precomputed in the data: use them as given, never redo spread math. Only cite numbers from the data or your query results. Finish by calling publish_review exactly once (both teams in team_notes, by Kalshi code); don't write the review as a normal message."""
 
@@ -466,6 +466,17 @@ def _create(client, messages, model: str, effort: str):
         return client.beta.messages.create(extra_body={"fallbacks": "default"}, **kwargs)
 
 
+def _conditions(season: int, row: pd.Series) -> dict:
+    """Both teams' game logs with opponent ranks, starting QBs and weather
+    (comparable_games), so the reviewer can tell an odd game from a trend."""
+    import comparable_games as cg
+    try:
+        return {_k(t): cg.team_games(t, season) for t in (row["away_team"], row["home_team"])}
+    except Exception as e:
+        traceback.print_exc()
+        return {"error": str(e)}
+
+
 def review_game(game_id: str, client=None, model: str = MODEL, effort: str = EFFORT) -> dict:
     """Review one finished game, save it, and update both teams' notebooks."""
     import week_feed as wf
@@ -487,6 +498,7 @@ def review_game(game_id: str, client=None, model: str = MODEL, effort: str = EFF
         "facts": facts,
         "season_log": {away: season_log(pbp, sched, row["away_team"], week),
                        home: season_log(pbp, sched, row["home_team"], week)},
+        "conditions_game_log": _conditions(season, row),
         "current_notebooks": {t: (team_notes(t) or {}).get("notes") or "(none yet)" for t in (away, home)},
         "previews": [_preview_for_review(p) for p in posts],
     }

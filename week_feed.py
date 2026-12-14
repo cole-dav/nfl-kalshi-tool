@@ -41,6 +41,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import advanced_metrics as am
 import bet_ledger as bl
+import comparable_games as cg
 import engine_agent as ea
 import game_review as gr
 import madden_ratings as mr
@@ -51,7 +52,8 @@ EFFORT = "medium"
 # Bump when the writer prompt changes meaningfully; results split by it.
 # 1: engine-led picks (to 2026-11-11). 2: edge + football case, may pass, assumptions, notebooks.
 # 3: production metrics (over expected, EPA, tendencies) replace Madden matchups; game script per team.
-PROMPT_VERSION = 3
+# 4: comparable games first (current QB, similar opponents, normal weather, halftime adjustments).
+PROMPT_VERSION = 4
 MAX_TOKENS = 16000
 MAX_TOOL_ITERS = 10
 FEED_PATH = os.path.join(os.path.dirname(__file__), "data", "feed", "posts.json")
@@ -272,7 +274,9 @@ def grades(week: int | None = None) -> dict:
             "prompt_versions": {"1": "Engine-led: bet the engine's top edge, story written around it",
                                 "2": "Edge + football case must agree, may pass, assumptions, team notebooks",
                                 "3": "v2 built on production metrics (over expected, EPA, tendencies), "
-                                     "Madden only for injuries, game script per team"}}
+                                     "Madden only for injuries, game script per team",
+                                "4": "v3 reading comparable games first: current QB, similar opponents, "
+                                     "normal weather, halftime adjustments"}}
 
 
 # -- game context handed to the model -------------------------------------------------------
@@ -310,8 +314,14 @@ def game_context(detail: dict) -> dict:
         "implied_points": _implied(detail),
         "injuries": {}, "tendency_reads": [],
     }
+    nv_away, nv_home = nd.kalshi_to_nflverse_team(away), nd.kalshi_to_nflverse_team(home)
     try:
-        ctx["team_profiles"] = am.matchup_profile(nd.kalshi_to_nflverse_team(away), nd.kalshi_to_nflverse_team(home))
+        ctx["comparable_games"] = cg.matchup(nv_away, nv_home)
+    except Exception as e:
+        traceback.print_exc()
+        ctx["comparable_games"] = {"error": str(e)}
+    try:
+        ctx["team_profiles"] = am.matchup_profile(nv_away, nv_home)
     except Exception as e:
         traceback.print_exc()
         ctx["team_profiles"] = {"error": str(e)}
@@ -412,7 +422,8 @@ SYSTEM_PROMPT = """You write the game previews in the weekly feed of an NFL rese
 
 Each request gives you one game's context:
 - Kalshi lines, including team totals, and implied_points (each team's points implied by the spread and total).
-- team_profiles: each team's offense and defense from play-by-play and Next Gen Stats, with league rank (1 = best of 32, or highest for pure tendencies like pass rate) and league average. Early-season rates are regressed toward last season. Offense: pass_yds_oe_per_att (passing yards over expected per attempt), cpoe, yac_oe, rush_yds_oe_per_att, EPA per play and per rush, success and explosive rates, sack rate, 3-and-out, 3rd-down and TD-drive rates, red-zone trips and TD %, points by half, and play calling (neutral pass rate, pass rate over expected, first-15 pass rate, pass rate leading/trailing, pace, target shares, aDOT, deep rate). Defense: the same allowed, including passing yards over expected and CPOE allowed, and EPA per target allowed to WR/TE/RB.
+- comparable_games, per team: the offense against defenses ranked like this opponent's, and the defense against offenses ranked like this one (normal-weather games; a with-weather version, tagged, when that leaves under 2 games); after a QB change, the current starter's games (weather games kept and tagged); the last 4 normal-weather games; plan_shift_neutral_pass (how the team's neutral pass rate moved against similar opponents); first- vs second-half EPA with the rank of each unit's change after halftime (1 = improves most); and a one-line game log with opponent ranks, both starting QBs and weather.
+- team_profiles: each team's season offense and defense from play-by-play and Next Gen Stats, with league rank (1 = best of 32, or highest for pure tendencies like pass rate) and league average. Early-season rates are regressed toward last season. Offense: pass_yds_oe_per_att (passing yards over expected per attempt), cpoe, yac_oe, rush_yds_oe_per_att, EPA per play and per rush, success and explosive rates, sack rate, 3-and-out, 3rd-down and TD-drive rates, red-zone trips and TD %, points by half, and play calling (neutral pass rate, pass rate over expected, first-15 pass rate, pass rate leading/trailing, pace, target shares, aDOT, deep rate). Defense: the same allowed, including passing yards over expected and CPOE allowed, and EPA per target allowed to WR/TE/RB.
 - key_players_ngs: each team's QBs, backs and top targets (CPOE, time to throw, rush yards over expected, stacked-box rate, separation, YAC over expected, air-yard share). These are season numbers: check the injury report before treating a player as active.
 - Both injury reports. madden_ovr is there only as a rough guide to how much a missing player matters (an absent 85+ starter usually matters, a backup usually doesn't).
 - Tendency reads, the engine's top edges, a scouting notebook on each team written by the post-game reviewer after earlier games, and recent lessons from reviews of past previews.
@@ -423,8 +434,9 @@ What the engine is, and isn't
 - So the engine prices; it doesn't scout. The football case is yours.
 
 How to work
-- Build your own read first, from production: how each offense's efficiency, over-expected numbers and play calling meet the opposing defense's (e.g. a top-5 offense in passing yards over expected against a bottom-10 defense in passing yards over expected allowed), which injuries actually change that (who's out, who replaces them), how the notebooks say these teams play, and how the implied team totals compare with what the numbers suggest. Cite numbers with their ranks. Don't argue matchups from Madden ratings.
-- Then write the game script: for each team, how its offense attacks this defense (run/pass mix, pace, who gets the volume, where it succeeds or stalls) and what its defense takes away and gives up, plus a projected point total. Keep the lean, the bets and the assumptions consistent with it. Then look at the edges.
+- Season averages are only evidence across comparable games. Football is matchup-dependent: teams change their plans per opponent and good teams adjust at halftime. So weigh, in order: the current starting QB's games, games against opponents like this one, and recent normal-weather form; use season numbers as background. Say how many games a number rests on, and treat a single odd game (rain, wind, a backup QB, a blowout) as noise, not a trend, including in the notebooks.
+- Build your own read first: how each offense's efficiency, over-expected numbers and play calling meet the opposing defense's (e.g. a top-5 offense in passing yards over expected against a bottom-10 defense in passing yards over expected allowed), which injuries actually change that (who's out, who replaces them), how the notebooks say these teams play, and how the implied team totals compare with what the numbers suggest. Cite numbers with their ranks. Don't argue matchups from Madden ratings.
+- Then write the game script: for each team, how its offense attacks this defense (run/pass mix and how it shifts for this kind of opponent, pace, who gets the volume, where it succeeds or stalls), what its defense takes away and gives up, how the halves likely differ given each side's halftime adjustment, plus a projected point total. Keep the lean, the bets and the assumptions consistent with it. Then look at the edges.
 - A bet needs both: an engine edge of ~2c or more on a market with real volume, and a football reason that points the same way. If your read argues against an edge, don't bet it. Don't write a narrative to justify a bet you'd make anyway.
 - Passing is a fine outcome. If nothing passes both tests, leave bets empty, set confidence low, and say why in pass_reason.
 - Use price_market / price_parlay / build_ladder to check legs before recommending them; get_game_context adds weather. Only use market tickers that appear in the context or in tool results. Kalshi combos allow at most one game-level leg (ML, spread, total, team total) per game.
@@ -553,6 +565,58 @@ def write_preview(event_ticker: str, client=None, model: str = MODEL, effort: st
     return post
 
 
+# -- automatic previews (FEED_AUTO_GENERATE=1) --------------------------------------------------
+
+AUTO_LEAD = bl.timedelta(hours=24)    # write a game's preview this long before kickoff
+AUTO_CHECK_S = 1800
+AUTO_MAX_FAILURES = 3                 # per game, so a broken game can't keep spending
+
+
+def due_previews(now=None, games=None) -> list[str]:
+    """Open Kalshi games with no live post that kick off within AUTO_LEAD,
+    soonest first. Every open game is checked, not one week's bucket: Kalshi
+    markets close days after the game, so the default week can still be the
+    last one when Thursday's game comes due."""
+    from kalshi_markets import MarketIndex
+    now = now or bl._now()
+    have = _load()
+    due = []
+    for g in games if games is not None else MarketIndex().get_week_games():
+        if g["event_ticker"] in have:
+            continue
+        sched = nd.find_upcoming_game(nd.kalshi_to_nflverse_team(g["away"]), nd.kalshi_to_nflverse_team(g["home"]))
+        if sched and now < _kickoff(sched) <= now + AUTO_LEAD:
+            due.append((_kickoff(sched), g["event_ticker"]))
+    return [ev for _, ev in sorted(due)]
+
+
+def generate_loop() -> None:
+    """Server thread (FEED_AUTO_GENERATE=1): write each game's live preview
+    about AUTO_LEAD before kickoff. The bets are recorded and graded by the
+    ledger like any other live post."""
+    if os.environ.get("FEED_AUTO_GENERATE") != "1":
+        return
+    time.sleep(180)
+    failures: dict[str, int] = {}
+    while True:
+        try:
+            if ea.chat_enabled():
+                for ev in due_previews():
+                    if failures.get(ev, 0) >= AUTO_MAX_FAILURES:
+                        continue
+                    try:
+                        post = write_preview(ev)
+                        print(f"week_feed: auto preview {ev}: {post['headline']} "
+                              f"(${post['stats']['cost_usd']:.3f}, {len(post['bets'])} bets)", flush=True)
+                    except Exception:
+                        failures[ev] = failures.get(ev, 0) + 1
+                        print(f"week_feed: auto preview {ev} failed ({failures[ev]}/{AUTO_MAX_FAILURES})", flush=True)
+                        traceback.print_exc()
+        except Exception:
+            traceback.print_exc()
+        time.sleep(AUTO_CHECK_S)
+
+
 def write_ab(event_ticker: str, models: list[str], client=None, effort: str = EFFORT) -> dict:
     """Same game, same context, one independent run per model, in parallel.
     Saved to the A/B store, not the live feed. Returns {model: post or error}."""
@@ -600,10 +664,14 @@ def _schedule(away: str, home: str) -> tuple[int | None, str | None]:
         return None, None
     if not sched:
         return None, None
+    return sched["week"], bl._iso(_kickoff(sched))
+
+
+def _kickoff(sched: dict):
+    """Kickoff datetime of an nflverse schedule row (gameday + gametime are Eastern)."""
     from datetime import datetime
     from zoneinfo import ZoneInfo
-    ko = datetime.fromisoformat(f"{sched['gameday']}T{sched['gametime']}").replace(tzinfo=ZoneInfo("America/New_York"))
-    return sched["week"], bl._iso(ko)
+    return datetime.fromisoformat(f"{sched['gameday']}T{sched['gametime']}").replace(tzinfo=ZoneInfo("America/New_York"))
 
 
 def _build_post(event_ticker: str, detail: dict, inp: dict, slip: dict) -> dict:

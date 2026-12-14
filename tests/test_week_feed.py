@@ -52,6 +52,8 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(ss, "price_legs", fake_price_legs)
     monkeypatch.setattr(wo, "build_game_detail", lambda ev: dict(DETAIL))
     monkeypatch.setattr(wf, "_edges", lambda ev: [])
+    import comparable_games as cg
+    monkeypatch.setattr(cg, "matchup", lambda a, h: {"WAS": {"halftime": {"off_2h_change_rank": 3}}})
     import advanced_metrics as am
     monkeypatch.setattr(am, "matchup_profile", lambda a, h: {"WAS": {"offense": {"cpoe": {"value": -2.0, "rank": 28}}},
                                                              "NYG": {"defense": {}}})
@@ -178,7 +180,8 @@ def test_context_is_production_led_and_post_keeps_game_script():
     assert "matchups" not in ctx                                   # no Madden OVR gaps any more
     assert ctx["injuries"]["WAS"][0]["madden_ovr"] == 94
     post = wf._build_post(EVENT, detail, PUBLISH, ea.normalize_slip({}))
-    assert post["prompt_version"] == 3 and post["implied_points"]["NYG"] == 22.0
+    assert ctx["comparable_games"]["WAS"]["halftime"]["off_2h_change_rank"] == 3
+    assert post["prompt_version"] == 4 and post["implied_points"]["NYG"] == 22.0
     assert [t["team"] for t in post["game_script"]] == ["WAS", "NYG"]
     names = set(wf.PUBLISH_TOOL["input_schema"]["properties"]["game_script"]["items"]["properties"])
     assert names == {"team", "projected_points", "offense", "defense"}
