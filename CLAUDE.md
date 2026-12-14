@@ -27,8 +27,11 @@ Rollback to the laptop and other procedures: `deploy/README.md`.
 
 The Week tab's posts are written by `week_feed.py` (Claude + the quant engine)
 and stored in `data/feed/posts.json` on each host (gitignored, not deployed).
-The WRITE buttons only appear on a direct localhost visit, so on the VPS posts
-are written with the CLI, which needs `ANTHROPIC_API_KEY` in the server `.env`:
+On the VPS the server writes each game's live preview by itself about 24h
+before kickoff (`FEED_AUTO_GENERATE=1` in its `.env`, since 2026-12-14; it
+gives up on a game after 3 failures). The WRITE buttons only appear on a direct
+localhost visit, so anything else on the VPS (a rewrite, a missed game, A/B
+runs) uses the CLI, which needs `ANTHROPIC_API_KEY` in the server `.env`:
 
 ```sh
 ssh propsterminal 'cd /opt/propsterminal/app && runuser -u propsterminal -- /opt/propsterminal/venv/bin/python week_feed.py generate --missing'
