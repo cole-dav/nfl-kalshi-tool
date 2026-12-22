@@ -78,6 +78,7 @@ TTL_NEWS = 30 * 60
 TTL_STATIC = 60 * 60   # player list, game logs, video index
 SLATE_REFRESH_SECONDS = 30
 TTL_HISTORY = 60      # /api/history, /api/movers (recorded prices; see odds_history.py)
+MAX_WEEK = 22         # Super Bowl
 HISTORY_MIN_HOURS, HISTORY_MAX_HOURS, HISTORY_MAX_TICKERS = 1, 24 * 14, 20
 _TICKER_RE = re.compile(r"^[A-Z0-9][A-Z0-9._-]{0,99}$")
 
@@ -219,6 +220,16 @@ def _player_warmer():
         elapsed = time.time() - start
         print(f"warmer: rebuilt {built} of {len(pages)} slate pages ({failed} failed) in {elapsed:.0f}s", flush=True)
         time.sleep(max(30.0, WARM_PASS_SECONDS - elapsed))
+
+
+def _week_param(qs: dict) -> int | None:
+    """?week=N, or None (the current week) when it's missing or not an NFL
+    week, so made-up weeks don't each become a cached page."""
+    try:
+        week = int((qs.get("week") or [""])[0])
+    except ValueError:
+        return None
+    return week if 1 <= week <= MAX_WEEK else None
 
 
 def _movers(hours: float, kind: str, limit: int) -> dict:
@@ -460,9 +471,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/week":
             try:
-                week = (parse_qs(parsed.query).get("week") or [""])[0].strip()
-                if week.isdigit():
-                    self._send_snapshot(f"week:{int(week)}", lambda: wo.build_week_overview(int(week)), TTL_LIVE)
+                week = _week_param(parse_qs(parsed.query))
+                if week is not None:
+                    self._send_snapshot(f"week:{week}", lambda: wo.build_week_overview(week), TTL_LIVE)
                 else:
                     self._send_snapshot("week:current", lambda: wo.build_week_overview(None), TTL_LIVE)
             except Exception as e:
@@ -485,8 +496,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/feed/grades":
             # Graded bets for one week, sliced by model / prompt version / market, with review verdicts.
-            week = (parse_qs(parsed.query).get("week") or [""])[0].strip()
-            self._send_json(wf.grades(int(week) if week.isdigit() else None))
+            self._send_json(wf.grades(_week_param(parse_qs(parsed.query))))
             return
 
         if parsed.path in ("/api/feed/audit", "/api/feed/review"):
@@ -503,8 +513,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if parsed.path in ("/api/feed", "/api/week_injuries"):
-            week = (parse_qs(parsed.query).get("week") or [""])[0].strip()
-            week = int(week) if week.isdigit() else None
+            week = _week_param(parse_qs(parsed.query))
             key = f"week:{week}" if week is not None else "week:current"
             try:
                 overview = snap.get(key, lambda: wo.build_week_overview(week), TTL_LIVE)

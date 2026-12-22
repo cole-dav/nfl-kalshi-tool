@@ -89,11 +89,46 @@ def test_refresh_skips_fresh_entries():
 
 
 def test_lru_cap(monkeypatch):
-    monkeypatch.setattr(snap, "MAX_ENTRIES", 3)
+    monkeypatch.setattr(snap, "MAX_LOOKUPS", 3)
     for i in range(5):
         snap.get(f"k{i}", lambda i=i: i, 60)
     assert snap.age("k0") is None and snap.age("k1") is None
     assert snap.age("k4") is not None
+
+
+def test_junk_lookups_never_evict_pages_or_pile_up_on_disk(monkeypatch, tmp_path):
+    monkeypatch.setattr(snap, "_persist", {"dir": None, "sanitize": None})
+    monkeypatch.setattr(snap, "MAX_LOOKUPS", 5)
+    snap.enable_persistence(str(tmp_path), lambda d: d, 3600)
+    snap.get("week:current", lambda: "slate", 60)
+    snap.get("player:00-1", lambda: "page", 60)
+    for i in range(50):
+        snap.get(f"history:48:T{i}", lambda i=i: i, 60)
+    assert snap.age("week:current") is not None and snap.age("player:00-1") is not None
+    assert snap.count() == 7 and len(list(tmp_path.iterdir())) == 7
+
+
+def test_failed_first_builds_dont_hold_slots(monkeypatch):
+    monkeypatch.setattr(snap, "MAX_ENTRIES", 3)
+    snap.get("game:REAL", lambda: "ok", 60)
+    for i in range(10):
+        with pytest.raises(ValueError):
+            snap.get(f"game:JUNK{i}", lambda: (_ for _ in ()).throw(ValueError("unknown")), 60)
+    assert snap.age("game:REAL") is not None
+
+
+def test_entry_evicted_while_building_keeps_its_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(snap, "_persist", {"dir": None, "sanitize": None})
+    monkeypatch.setattr(snap, "MAX_LOOKUPS", 1)
+    snap.enable_persistence(str(tmp_path), lambda d: d, 3600)
+
+    def build():
+        snap.get("other", lambda: 1, 60)  # pushes "k" out mid-build
+        return 2
+
+    assert snap.get("k", build, 60) == 2
+    assert snap.age("k") is not None and snap.count() == 1
+    assert len(list(tmp_path.iterdir())) == 1
 
 
 def test_account_scoped_kalshi_paths_are_never_cached(monkeypatch):
