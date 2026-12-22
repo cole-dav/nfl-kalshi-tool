@@ -93,7 +93,8 @@ A fair-value engine behind the Bet Builder drawer. It has four backend modules:
   - Center: a weighted least-squares fit to the Kalshi moneyline and every spread (or total) strike, blended 15% toward the nflverse line.
   - Team totals come from `(T ± M) / 2`.
   - It also flags hard ladder arbs: nested strikes (e.g. -3.5 bid above the ML ask), disjoint spreads whose bids sum past $1, and both moneylines asking under $1.
-- `prop_model.py` projects each player stat.
+- `prop_ml.py` is the trained projection for players with a real role: one regression per prop type, fitted on 2019+ player-games, plus a fitted spread. See "Trained prop model" below.
+- `prop_model.py` turns projections into prices. For players the trained model doesn't cover, it uses a hand-set formula:
   - Projection: a recency-weighted baseline multiplied by adjustments for opponent defense, implied team points, opponent pace, game script (`team_tendencies`), wind and injury status.
   - Distributions: lognormal for yards (plus a zero mass), negative binomial for counts, and Poisson for TDs (TD share × implied team TDs).
   - The final location is a blend: at most 35% model and at least 65% the location fitted to the Kalshi ladder. The model weight shrinks when the player has few games.
@@ -118,8 +119,31 @@ Run the tests with `python -m pytest tests`. They are offline, using synthetic m
 Caveats:
 - Edges exclude Kalshi fees (~0.07·p·(1−p) per contract).
 - Game lines are mostly market consensus, so game "edges" are small by design.
-- Prop edges are model opinions: shrunk toward the market, but uncalibrated.
+- Prop probabilities are calibrated against results, but have not been tested against Kalshi prices. Beating the old model is not the same as beating the market.
 - Games already in progress are skipped (the model is pregame only).
+
+## Trained prop model
+
+`tools/train_props.py` scores the models walk-forward (each season predicted only from earlier ones), refits on everything, and writes `data/models/props_v1.json`. The server needs no extra packages; training needs `requirements-train.txt`.
+
+```
+pip install -r requirements-train.txt
+python tools/train_props.py            # score + write weights (~1-3 min once data is cached)
+python tools/train_props.py --score    # score only
+```
+
+Rerun it weekly in season, then commit the JSON and deploy. `PROP_MODEL=legacy` in `.env` switches back to the hand-set formula.
+
+Results on 2023 through 2026 Week 15 (about 58k player-props), against a point-in-time replay of the old formula, both without any Kalshi blend:
+
+| | Old formula | Trained |
+|---|---|---|
+| Log loss (lower is better) | 0.476 | 0.433 |
+| Brier score (lower is better) | 0.151 | 0.141 |
+| Average calibration error | 4.4 pts | 0.4 pts |
+| When it said 90%+, how often it hit | 87% | 95% |
+
+Game lines were tested too: adding team-efficiency stats to the closing spread did not improve on the spread alone, so `fair_value.py` stays market-based.
 
 ## Video (YouTube embeds)
 
