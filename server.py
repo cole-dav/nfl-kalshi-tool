@@ -114,6 +114,15 @@ _STARTED_AT = time.time()
 _slate_pass_at: float | None = None
 
 
+# Bodies are leg lists, a chat message with the slip, or a private key.
+MAX_BODY_BYTES = 256 * 1024
+SOCKET_TIMEOUT = 30  # seconds one read/write may stall; building a response doesn't count
+
+
+class BodyTooLarge(ValueError):
+    pass
+
+
 def _cache_warmer():
     """Keep nflverse data, rankings and Madden ratings loaded in memory and
     refetch them here when they go stale, so page requests never wait on it."""
@@ -262,6 +271,8 @@ def _sanitize(obj):
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = SOCKET_TIMEOUT  # applied to the socket by StreamRequestHandler
+
     def log_message(self, fmt, *args):
         sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
 
@@ -722,9 +733,26 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"error": f"history lookup failed: {e}"}, status=500)
 
     def _read_json(self) -> dict:
+        """The JSON object in the body ({} if empty). ValueError on anything else."""
         length = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(length) if length else b"{}"
-        return json.loads(raw or b"{}")
+        if length < 0:
+            raise ValueError("negative Content-Length")
+        if length > MAX_BODY_BYTES:
+            raise BodyTooLarge
+        body = json.loads(self.rfile.read(length) or b"{}")
+        if not isinstance(body, dict):
+            raise ValueError("body must be a JSON object")
+        return body
+
+    def _read_json_or_reject(self) -> dict | None:
+        """The body, or None after answering 400/413."""
+        try:
+            return self._read_json()
+        except BodyTooLarge:
+            self._send_json({"error": f"body is over {MAX_BODY_BYTES // 1024} KB"}, status=413)
+        except (ValueError, RecursionError):
+            self._send_json({"error": "body must be a JSON object"}, status=400)
+        return None
 
     def _require_session_client(self):
         """Returns the visiting session's Kalshi client, or sends a 401 and
@@ -776,10 +804,8 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
 
         if parsed.path == "/api/login":
-            try:
-                body = self._read_json()
-            except (ValueError, json.JSONDecodeError):
-                self._send_json({"error": "body must be JSON"}, status=400)
+            body = self._read_json_or_reject()
+            if body is None:
                 return
             api_key_id = str(body.get("api_key_id") or "").strip()
             private_key_pem = str(body.get("private_key_pem") or "").strip()
@@ -802,10 +828,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": True}, set_cookie=f"{SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
             return
 
-        try:
-            body = self._read_json()
-        except (ValueError, json.JSONDecodeError):
-            self._send_json({"error": "body must be JSON"}, status=400)
+        body = self._read_json_or_reject()
+        if body is None:
             return
         legs = body.get("legs") or []
 

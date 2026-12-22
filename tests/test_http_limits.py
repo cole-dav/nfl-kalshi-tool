@@ -47,3 +47,30 @@ def test_game_log_season_is_bounded(port, monkeypatch):
     for season in offered:  # everything the UI offers still works
         assert request(port, "GET", f"/api/gamelog?id=x&season={season}")[0] == 200
     assert asked == offered
+
+
+@pytest.mark.parametrize("path", ["/api/login", "/api/combo/validate"])
+@pytest.mark.parametrize("body", ["[]", "1", '"x"', "{", "[" * 100_000])
+def test_non_object_bodies_are_400(port, path, body):
+    assert request(port, "POST", path, body)[0] == 400
+
+
+@pytest.mark.parametrize("length,status", [("-1", b"400"), ("abc", b"400"), (str(server.MAX_BODY_BYTES + 1), b"413"),
+                                           ("99999999999", b"413")])
+def test_bad_content_length_is_answered_without_reading(port, length, status):
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+        s.sendall(f"POST /api/login HTTP/1.1\r\nHost: x\r\nContent-Length: {length}\r\n\r\n".encode())
+        assert s.recv(100).split()[1] == status
+
+
+def test_large_but_allowed_body(port):
+    body = json.dumps({"legs": [], "pad": "x" * (server.MAX_BODY_BYTES - 100)})
+    assert request(port, "POST", "/no-such-route", body)[0] == 404
+
+
+@pytest.mark.parametrize("sent", [b"GET / HT", b"POST /api/login HTTP/1.1\r\nContent-Length: 50\r\n\r\n{"])
+def test_stalled_connections_are_dropped(port, monkeypatch, sent):
+    monkeypatch.setattr(server.Handler, "timeout", 0.2)
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+        s.sendall(sent)
+        assert s.recv(100) == b""  # closed by the server, not hung
