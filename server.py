@@ -64,6 +64,7 @@ from collections import defaultdict
 from kalshi_markets import MarketIndex
 import bdb_tracking as bdb
 import viz_lab as lab
+import trade_desk as desk
 
 SESSION_COOKIE = "sid"
 
@@ -353,7 +354,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(_health(), cache="no-store")
             return
 
-        if parsed.path == "/" or parsed.path == "/index.html":
+        # /desk is the same page; it opens on the Trade Desk (static/desk.js).
+        if parsed.path in ("/", "/index.html", "/desk"):
             self._send_file(os.path.join(STATIC_DIR, "index.html"), "text/html; charset=utf-8")
             return
 
@@ -555,6 +557,18 @@ class Handler(BaseHTTPRequestHandler):
             self._send_file(os.path.join(STATIC_DIR, "lab.js"), "text/javascript; charset=utf-8")
             return
 
+        if parsed.path == "/static/desk.js":
+            self._send_file(os.path.join(STATIC_DIR, "desk.js"), "text/javascript; charset=utf-8")
+            return
+
+        if parsed.path == "/api/desk/performance":
+            arg = lambda k: (parse_qs(parsed.query).get(k) or [""])[0].strip() or None
+            try:
+                self._send_json(desk.report(arg("label"), arg("type"), arg("from"), arg("to")))
+            except ValueError as e:
+                self._send_json({"error": str(e)}, status=400)
+            return
+
         if parsed.path == "/api/player_ngs":
             # Research-ticket NGS panel: current season only (betting-facing).
             qs = parse_qs(parsed.query)
@@ -714,6 +728,22 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length else b"{}"
         return json.loads(raw or b"{}")
 
+    def _desk_import(self):
+        """Kalshi's realized P&L export as the raw request body (.csv or its .zip).
+        The octet-stream type is required so another website can't post here from a
+        visitor's browser without a CORS preflight, which this server never grants."""
+        length = int(self.headers.get("Content-Length") or 0)
+        if self.headers.get("Content-Type") != "application/octet-stream":
+            self._send_json({"error": "send the file as application/octet-stream"}, status=415)
+        elif not 0 < length <= desk.MAX_UPLOAD:
+            self.close_connection = True
+            self._send_json({"error": "the file is empty or too large"}, status=413)
+        else:
+            try:
+                self._send_json(desk.import_export(self.rfile.read(length)))
+            except desk.BadExport as e:
+                self._send_json({"error": str(e)}, status=400)
+
     def _require_session_client(self):
         """Returns the visiting session's Kalshi client, or sends a 401 and
         returns None. Used to gate every account-scoped action (positions,
@@ -788,6 +818,10 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/logout":
             sessions.destroy_session(self._session_token())
             self._send_json({"ok": True}, set_cookie=f"{SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+            return
+
+        if parsed.path == "/api/desk/import":
+            self._desk_import()
             return
 
         try:

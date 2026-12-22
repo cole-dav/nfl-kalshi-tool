@@ -324,6 +324,10 @@ class Position:
     ticker: str
     side: str
     lots: list[Lot] = field(repr=False, default_factory=list)
+    label: str = "unplanned"            # trade | gamble | unplanned
+    after_fact: bool = False            # labeled by the import, not by a locked ticket
+    prob: Decimal | None = None         # my locked probability for this side
+    close_price: Decimal | None = None  # this side's bid/ask midpoint at kickoff; None = missing
 
     @property
     def market(self) -> Market:
@@ -337,6 +341,10 @@ class Position:
     def stake(self) -> Decimal:
         """Contracts x entry price. Fees are not in the stake; they come out of net."""
         return sum((l.contracts * l.entry_price for l in self.lots), ZERO)
+
+    @property
+    def entry_price(self) -> Decimal:
+        return self.stake / self.contracts
 
     @property
     def fees(self) -> Decimal:
@@ -419,3 +427,47 @@ def ir_by_season(positions: Iterable[Position]) -> dict[int, float | None]:
         if p.stake > 0:
             by.setdefault(season_of(p.opened), []).append(p.r)
     return {s: information_ratio(r)[1] for s, r in sorted(by.items())}
+
+
+def breakdown(positions: Iterable[Position]) -> list[dict]:
+    """performance() per market type, most bets first."""
+    by: dict[str, list[Position]] = {}
+    for p in positions:
+        by.setdefault(p.market.market_type, []).append(p)
+    rows = [{"market_type": k, **performance(v), "small_sample": len(v) < cfg.SMALL_SAMPLE} for k, v in by.items()]
+    return sorted(rows, key=lambda r: (-r["positions"], r["market_type"]))
+
+
+def closing_line(positions: Iterable[Position]) -> dict:
+    """Average closing price minus entry price in cents, and how often the close was
+    higher than the entry. Positions with no recorded close are only counted."""
+    ps = list(positions)
+    diffs = [float(p.close_price - p.entry_price) * 100 for p in ps if p.close_price is not None]
+    return {
+        "with_close": len(diffs),
+        "missing": len(ps) - len(diffs),
+        "avg_cents": statistics.fmean(diffs) if diffs else None,
+        "beat_pct": sum(d > 0 for d in diffs) / len(diffs) if diffs else None,
+    }
+
+
+def calibration(positions: Iterable[Position], width: int = 10) -> list[dict]:
+    """My locked probability vs. how often the bet won, in `width`-point buckets."""
+    by: dict[int, list[Position]] = {}
+    for p in positions:
+        if p.prob is not None:
+            by.setdefault(min(int(p.prob * 100) // width, (100 - 1) // width), []).append(p)
+    return [{"from": b * width, "to": (b + 1) * width, "positions": len(ps),
+             "avg_prob": statistics.fmean(float(p.prob) for p in ps),
+             "win_rate": sum(p.net > 0 for p in ps) / len(ps)} for b, ps in sorted(by.items())]
+
+
+def step_up(positions: Iterable[Position]) -> list[dict]:
+    """Pass/fail for each larger stake, from new trades only: labels locked before the
+    bet, not after the fact. Reports; never changes the stake."""
+    new = [p for p in positions if p.label == "trade" and not p.after_fact]
+    close, net = closing_line(new), sum((p.net for p in new), ZERO)
+    beat = close["avg_cents"] is not None and close["avg_cents"] > 0
+    return [{"stake": stake, "needed": need, "trades": len(new), "enough": len(new) >= need,
+             "beating_close": beat, "missing_close": close["missing"], "profitable": net > 0,
+             "pass": len(new) >= need and beat and net > 0} for need, stake in cfg.STEP_UPS]

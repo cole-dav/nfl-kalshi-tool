@@ -10,6 +10,11 @@ from zoneinfo import ZoneInfo
 TZ = ZoneInfo("America/New_York")
 TRACKING_START = datetime(2026, 8, 26, tzinfo=TZ)
 
+# When tickets went live. Fills opened before this can't have had a ticket, so they
+# are labeled after the fact (see trade_desk.label_position). None: not live yet.
+TICKETS_LIVE_FROM: datetime | None = None
+HISTORIC_GAMBLE_OVER = Decimal("10")    # those labels: a stake above this is a gamble
+
 BANKROLL = Decimal("950")
 STAKE = Decimal("3")            # most a trade may cost, fees included
 MAX_PER_GAME = Decimal("6")     # open positions + resting tickets + the new ticket

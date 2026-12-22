@@ -121,6 +121,20 @@ Caveats:
 - Prop edges are model opinions: shrunk toward the market, but uncalibrated.
 - Games already in progress are skipped (the model is pregame only).
 
+## Trade Desk (`/desk`)
+
+A journal and performance page for real bets. It never places, changes or
+cancels orders.
+
+- `desk_config.py`: every limit (stake, game cap, gambling bucket, minimum edge).
+- `desk_calc.py`: fees, edge, sizing, rule checks and statistics; no I/O.
+- `trade_desk.py` + `static/desk.js`: Kalshi realized-P&L import (`.csv` or its
+  `.zip`), the report and the page.
+- Data lives in `data/desk/desk.sqlite3` (gitignored, in the nightly backup;
+  `DESK_DB_PATH` overrides it). Re-importing an overlapping export adds only new rows.
+- There is no login: anyone who opens `/desk` can read and import. The rail
+  button only appears in browsers that have opened `/desk`, or on localhost.
+
 ## Video (YouTube embeds)
 
 `video_index.py` indexes YouTube playlists and matches each video to an

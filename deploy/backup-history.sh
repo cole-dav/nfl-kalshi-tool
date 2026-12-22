@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Nightly backup of the server state that can't be regenerated: the
-# odds-history SQLite DB and data/feed (week-feed posts and the bet ledger). Run by propsterminal-backup.timer as the app
+# odds-history SQLite DB, data/feed (week-feed posts and the bet ledger) and
+# data/desk (Trade Desk journal). Run by propsterminal-backup.timer as the app
 # user; safe to run by hand any time:
 #
 #   sudo -u propsterminal /opt/propsterminal/app/deploy/backup-history.sh
@@ -29,6 +30,16 @@ if [ -d "$APP_DIR/data/feed" ]; then
   find "$BACKUP_DIR" -maxdepth 1 -name 'feed-*.tar.gz' -mtime +"$((KEEP_DAYS - 1))" -print -delete
 fi
 
+desk="$APP_DIR/data/desk/desk.sqlite3"
+if [ -f "$desk" ]; then
+  dtmp="$BACKUP_DIR/.desk-$stamp.sqlite3"
+  sqlite3 "$desk" ".timeout 30000" ".backup '$dtmp'"
+  gzip -c "$dtmp" > "$BACKUP_DIR/desk-$stamp.sqlite3.gz"
+  rm -f "$dtmp"
+  echo "backup: $BACKUP_DIR/desk-$stamp.sqlite3.gz"
+  find "$BACKUP_DIR" -maxdepth 1 -name 'desk-*.sqlite3.gz' -mtime +"$((KEEP_DAYS - 1))" -print -delete
+fi
+
 if [ ! -f "$DB" ]; then
   echo "no history DB at $DB -- nothing else to back up"
   exit 0
@@ -51,6 +62,6 @@ echo "backup: $out ($(du -h "$out" | cut -f1))"
 find "$BACKUP_DIR" -maxdepth 1 -name 'odds-*.sqlite3.gz' -mtime +"$((KEEP_DAYS - 1))" -print -delete
 
 if [ -n "${BACKUP_RCLONE_DEST:-}" ]; then
-  rclone copy --max-age 48h "$BACKUP_DIR" "$BACKUP_RCLONE_DEST" --include 'odds-*.sqlite3.gz' --include 'feed-*.tar.gz'
+  rclone copy --max-age 48h "$BACKUP_DIR" "$BACKUP_RCLONE_DEST" --include 'odds-*.sqlite3.gz' --include 'feed-*.tar.gz' --include 'desk-*.sqlite3.gz'
   echo "copied off-box to $BACKUP_RCLONE_DEST"
 fi
