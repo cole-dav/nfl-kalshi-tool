@@ -68,6 +68,10 @@ CREATE TABLE IF NOT EXISTS api_fills(
 CREATE TABLE IF NOT EXISTS api_positions(
   ticker TEXT PRIMARY KEY, side TEXT NOT NULL, contracts TEXT NOT NULL, cost TEXT NOT NULL
 );
+-- YES quote at kickoff (desk_closes.py). NULL quote: there was none, so it's missing.
+CREATE TABLE IF NOT EXISTS closes(
+  ticker TEXT PRIMARY KEY, kickoff TEXT NOT NULL, yes_bid TEXT, yes_ask TEXT, quote_ts INTEGER
+);
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
@@ -196,6 +200,7 @@ def load() -> tuple[list[dc.Position], Decimal, int]:
         matched = dc.match_tickets(lots, ticket_terms(con))
         labels = dict(con.execute("SELECT id, label FROM tickets WHERE saved_at IS NOT NULL"))
         first = first_probs(con)
+        closes = {r[0]: r[1:] for r in con.execute("SELECT ticker, kickoff, yes_bid, yes_ask FROM closes")}
     positions = []
     for label in ("trade", "gamble"):
         ids = {l: i for l, i in matched if i is not None and labels[i] == label}
@@ -205,6 +210,13 @@ def load() -> tuple[list[dc.Position], Decimal, int]:
     for p in dc.group_positions(l for l, i in matched if i is None):
         p.label, p.after_fact = label_position(p)
         positions.append(p)
+    for p in positions:
+        if p.ticker in closes:
+            kickoff, bid, ask = closes[p.ticker]
+            p.kickoff = datetime.fromisoformat(kickoff)
+            if bid is not None and not p.in_game:
+                mid = (Decimal(bid) + Decimal(ask)) / 2
+                p.close_price = mid if p.side == "yes" else dc.ONE - mid
     return sorted(positions, key=lambda p: (p.opened, p.ticker, p.side)), net, rows
 
 
@@ -277,6 +289,9 @@ def report(label: str | None = None, market_type: str | None = None, start: str 
         "all_in": dc.performance(tracked),
         "ir_by_season": [{"season": s, "ir": v} for s, v in dc.ir_by_season(shown).items()],
         "closing_line": dc.closing_line(shown),
+        # Finished games whose closing price hasn't been looked up yet.
+        "closes_pending": sum(p.kickoff is None and p.market.nfl and p.market.date is not None
+                              and p.market.date < datetime.now(cfg.TZ).date() for p in tracked),
         "calibration": dc.calibration(shown),
         "breakdown": dc.breakdown(shown),
         "progress": {"bets": trades["positions"], "target_bets": cfg.TARGET_BETS,
@@ -289,6 +304,6 @@ def report(label: str | None = None, market_type: str | None = None, start: str 
             "ticker": p.ticker, "side": p.side, "market_type": p.market.market_type, "game": p.market.game,
             "label": p.label, "after_fact": p.after_fact, "opened": p.opened.isoformat(),
             "contracts": p.contracts, "entry": p.entry_price, "stake": p.stake, "fees": p.fees, "net": p.net,
-            "prob": p.prob, "close": p.close_price, "r": p.r if p.stake else None,
+            "prob": p.prob, "close": p.close_price, "in_game": p.in_game, "r": p.r if p.stake else None,
         } for p in reversed(shown)],
     })

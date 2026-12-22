@@ -12,7 +12,7 @@ import math
 import re
 import statistics
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import date, datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Iterable, Sequence
 
@@ -190,6 +190,14 @@ class Market:
     market_type: str
     td_reason: str | None           # why the touchdown rule blocks it
 
+    @property
+    def date(self) -> date | None:
+        """The game date in the ticker."""
+        try:
+            return datetime.strptime((self.game or "")[:7].title(), "%y%b%d").date()
+        except ValueError:
+            return None
+
 
 def parse_market(ticker: str) -> Market:
     parts = ticker.strip().upper().split("-")
@@ -328,6 +336,7 @@ class Position:
     after_fact: bool = False            # labeled by the import, not by a locked ticket
     prob: Decimal | None = None         # my locked probability for this side
     close_price: Decimal | None = None  # this side's bid/ask midpoint at kickoff; None = missing
+    kickoff: datetime | None = None     # known once the closing price has been looked up
 
     @property
     def market(self) -> Market:
@@ -341,6 +350,11 @@ class Position:
     def stake(self) -> Decimal:
         """Contracts x entry price. Fees are not in the stake; they come out of net."""
         return sum((l.contracts * l.entry_price for l in self.lots), ZERO)
+
+    @property
+    def in_game(self) -> bool:
+        """Any of it was bought after kickoff, so a pre-kickoff close says nothing about it."""
+        return self.kickoff is not None and any(l.opened >= self.kickoff for l in self.lots)
 
     @property
     def entry_price(self) -> Decimal:
@@ -497,12 +511,15 @@ def breakdown(positions: Iterable[Position]) -> list[dict]:
 
 def closing_line(positions: Iterable[Position]) -> dict:
     """Average closing price minus entry price in cents, and how often the close was
-    higher than the entry. Positions with no recorded close are only counted."""
-    ps = list(positions)
+    higher than the entry. Positions bought after kickoff, or with no recorded close,
+    are only counted."""
+    everything = list(positions)
+    ps = [p for p in everything if not p.in_game]
     diffs = [float(p.close_price - p.entry_price) * 100 for p in ps if p.close_price is not None]
     return {
         "with_close": len(diffs),
         "missing": len(ps) - len(diffs),
+        "in_game": len(everything) - len(ps),
         "avg_cents": statistics.fmean(diffs) if diffs else None,
         "beat_pct": sum(d > 0 for d in diffs) / len(diffs) if diffs else None,
     }

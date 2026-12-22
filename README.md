@@ -134,6 +134,9 @@ cancels orders.
   price until a probability is locked, and re-runs every rule when a ticket is saved.
 - `desk_orders.py`: the one place an order would be submitted. Only a manual
   version (copy and paste) exists.
+- `desk_closes.py`: closing prices, the last bid/ask before the scheduled kickoff
+  from Kalshi's 1-minute candlesticks. A background thread fills them in after an
+  import. No quote means missing; bets made after kickoff are left out.
 - `desk_sync.py`: read-only fills and positions from Kalshi. Localhost only, with
   `KALSHI_DEFAULT_LOGIN=1` and an env key whose only scope is read; it refuses others.
 - Data lives in `data/desk/desk.sqlite3` (gitignored, in the nightly backup;

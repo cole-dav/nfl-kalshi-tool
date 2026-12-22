@@ -70,6 +70,10 @@ async function load() {
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || 'request failed');
     if (seq === dk.seq) dk.data = d;
+    clearTimeout(dk.timer);     // closing prices arrive in the background after an import
+    if (d.closes_pending) dk.timer = setTimeout(() => {
+      if (state.module === 'desk' && dk.tab === 'perf' && !document.hidden && !document.activeElement.closest('.dk-filters')) load();
+    }, 20000);
   } catch (e) {
     if (seq === dk.seq) dk.error = String(e.message || e);
   } finally {
@@ -102,6 +106,7 @@ function filtersHtml(d) {
 
 function tilesHtml(d) {
   const p = d.performance, c = d.closing_line, m = p.equal_roi_margin;
+  const closeNote = `${c.with_close} bets · ${c.missing} missing${c.in_game ? ` · ${c.in_game} bought after kickoff` : ''}`;
   const seasons = d.ir_by_season.map(s => `${s.season}: ${num(s.ir)}`).join(' · ');
   return `<div class="dk-tiles">
     ${tile('RECORD', p.positions ? rec(p) : '--', `${p.positions} positions`)}
@@ -110,7 +115,7 @@ function tilesHtml(d) {
     ${tile('EQUAL-STAKES ROI', pct(p.equal_roi), m == null ? 'needs 2 bets' : `&plusmn; ${(m * 100).toFixed(1)}% (95%)`)}
     ${tile('IR, CUMULATIVE', num(p.ir), `IC ${num(p.ic, 3)}${seasons ? ' · ' + seasons : ''}`)}
     ${tile('SIZING CHECK', num(p.ir_dollars), `IR on actual dollars vs ${num(p.ir)} at equal stakes`)}
-    ${tile('CLOSE VS ENTRY', c.avg_cents == null ? '--' : `${c.avg_cents > 0 ? '+' : ''}${c.avg_cents.toFixed(1)}¢`, c.with_close ? `${c.with_close} bets · ${c.missing} missing a close` : 'no closing prices yet')}
+    ${tile('CLOSE VS ENTRY', c.avg_cents == null ? '--' : `${c.avg_cents > 0 ? '+' : ''}${c.avg_cents.toFixed(1)}¢`, c.with_close ? closeNote : 'no closing prices yet')}
     ${tile('BEAT THE CLOSE', c.beat_pct == null ? '--' : `${(c.beat_pct * 100).toFixed(0)}%`, c.with_close ? `of ${c.with_close} bets` : 'no closing prices yet')}
   </div>`;
 }
@@ -149,7 +154,7 @@ function journalHtml(d) {
   const rows = list.map(p => `<tr><td>${day(p.opened)}</td><td class="l">${p.side.toUpperCase()} ${escapeHtml(p.ticker)}</td><td class="l">${escapeHtml(p.market_type)}</td>
     <td class="l"><span class="dk-tag ${p.label}"${p.after_fact ? ' title="Labeled after the fact"' : ''}>${p.label.toUpperCase()}</span>${p.after_fact ? ' <span class="dk-miss">after the fact</span>' : ''}</td>
     <td>${+p.contracts.toFixed(2)}</td><td>${cents(p.entry)}</td><td>${p.prob == null ? '<span class="dk-miss">none</span>' : (p.prob * 100).toFixed(1) + '%'}</td>
-    <td>${p.close == null ? '<span class="dk-miss">missing</span>' : cents(p.close)}</td><td>$${p.fees.toFixed(2)}</td><td>${usd(p.net)}</td></tr>`).join('');
+    <td>${p.close == null ? `<span class="dk-miss">${p.in_game ? 'in-game' : 'missing'}</span>` : cents(p.close)}</td><td>$${p.fees.toFixed(2)}</td><td>${usd(p.net)}</td></tr>`).join('');
   return `<div style="padding:0 4px 12px">${panel(`JOURNAL<span class="mono" style="margin-left:8px;font-size:9.5px;color:var(--dim)">${d.positions.length}</span>`,
     `<div class="rs-scroll"><table class="rs-tbl mono"><thead><tr><th>OPENED</th><th class="l">MARKET</th><th class="l">TYPE</th><th class="l">LABEL</th><th>QTY</th><th>ENTRY</th><th>MY PROB</th><th>CLOSE</th><th>FEES</th><th>NET</th></tr></thead><tbody>${rows || '<tr><td colspan="10">No bets.</td></tr>'}</tbody></table></div>
     ${d.positions.length > list.length ? `<div class="dk-pad"><button type="button" class="dk-btn" data-desk-all>SHOW ALL ${d.positions.length}</button></div>` : ''}`)}</div>`;
@@ -178,7 +183,7 @@ window.renderDesk = function renderDesk() {
   const top = el.scrollTop;
   el.innerHTML = `<div class="dk-bar"><span class="t">TRADE DESK</span>${tabs}
       <label class="dk-btn">IMPORT P&amp;L<input type="file" class="sr" accept=".csv,.zip" data-desk-file></label>
-      ${dk.note ? `<span class="n mono" role="status">${escapeHtml(dk.note)}</span>` : ''}${dk.loading && d ? '<span class="n mono">LOADING…</span>' : ''}</div>${body}`;
+      ${dk.note ? `<span class="n mono" role="status">${escapeHtml(dk.note)}</span>` : ''}${d && d.closes_pending ? `<span class="n mono">Looking up ${d.closes_pending} closing prices…</span>` : ''}${dk.loading && d ? '<span class="n mono">LOADING…</span>' : ''}</div>${body}`;
   el.scrollTop = top;
 };
 

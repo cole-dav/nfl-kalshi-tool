@@ -65,6 +65,7 @@ from kalshi_markets import MarketIndex
 import bdb_tracking as bdb
 import viz_lab as lab
 import trade_desk as desk
+import desk_closes
 import desk_sync
 import desk_tickets
 
@@ -752,6 +753,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             try:
                 self._send_json(desk.import_export(self.rfile.read(length)))
+                desk_closes.wake.set()
             except desk.BadExport as e:
                 self._send_json({"error": str(e)}, status=400)
 
@@ -976,6 +978,7 @@ def main():
     threading.Thread(target=_slate_refresher, daemon=True, name="slate-refresher").start()
     threading.Thread(target=_player_warmer, daemon=True, name="player-warmer").start()
     threading.Thread(target=bl.grader_loop, daemon=True, name="bet-grader").start()
+    threading.Thread(target=desk_closes.loop, daemon=True, name="closing-prices").start()
     threading.Thread(target=gr.review_loop, daemon=True, name="game-reviewer").start()  # FEED_AUTO_REVIEW=1
     threading.Thread(target=wf.generate_loop, daemon=True, name="preview-writer").start()  # FEED_AUTO_GENERATE=1
     print(f"Serving on http://{host}:{port}")
