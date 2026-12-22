@@ -38,6 +38,37 @@ CREATE TABLE IF NOT EXISTS pnl_rows(
   imported_at TEXT NOT NULL,
   {", ".join(f"{c} TEXT NOT NULL" for c in COLUMNS)}
 );
+-- A ticket is a draft from the moment its probability is locked until it is saved
+-- (saved_at set). Label, price and contracts never change after that.
+CREATE TABLE IF NOT EXISTS tickets(
+  id INTEGER PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  ticker TEXT NOT NULL,
+  side TEXT NOT NULL CHECK(side IN ('yes', 'no')),
+  title TEXT NOT NULL,
+  prob TEXT NOT NULL,
+  discarded INTEGER NOT NULL DEFAULT 0,
+  saved_at TEXT, label TEXT CHECK(label IN ('trade', 'gamble')),
+  price TEXT, contracts INTEGER, fee TEXT, cost TEXT, edge TEXT, taker INTEGER,
+  bid TEXT, ask TEXT,
+  filled TEXT NOT NULL DEFAULT '0',     -- contracts I marked as filled
+  expired INTEGER NOT NULL DEFAULT 0
+);
+-- Every probability ever entered. after_price: the market's price had been shown.
+CREATE TABLE IF NOT EXISTS prob_log(
+  id INTEGER PRIMARY KEY, ticket_id INTEGER NOT NULL, at TEXT NOT NULL, side TEXT NOT NULL,
+  prob TEXT NOT NULL, after_price INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS price_views(ticker TEXT PRIMARY KEY, first_at TEXT NOT NULL);
+-- Read-only copies from the Kalshi API (desk_sync.py).
+CREATE TABLE IF NOT EXISTS api_fills(
+  fill_id TEXT PRIMARY KEY, ticker TEXT NOT NULL, side TEXT NOT NULL, contracts TEXT NOT NULL,
+  price TEXT NOT NULL, fee TEXT NOT NULL, taker INTEGER NOT NULL, at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS api_positions(
+  ticker TEXT PRIMARY KEY, side TEXT NOT NULL, contracts TEXT NOT NULL, cost TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
 
@@ -46,12 +77,16 @@ class BadExport(ValueError):
 
 
 @contextlib.contextmanager
-def _db():
+def _db(write: bool = False):
+    """One transaction. write=True takes the write lock first, so a rule check and
+    the save that depends on it can't interleave with another save."""
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     con = sqlite3.connect(DB_PATH, timeout=30)
     try:
         con.executescript(SCHEMA)
         with con:
+            if write:
+                con.execute("BEGIN IMMEDIATE")
             yield con
     finally:
         con.close()
@@ -110,8 +145,7 @@ def import_export(data: bytes) -> dict:
     now = datetime.now(cfg.TZ).isoformat(timespec="seconds")
     cols = ", ".join(COLUMNS)
     added = 0
-    with _db() as con:
-        con.execute("BEGIN IMMEDIATE")
+    with _db(write=True) as con:
         have = Counter(con.execute(f"SELECT {cols} FROM pnl_rows").fetchall())
         for row, n in want.items():
             for _ in range(n - have[row]):
@@ -134,22 +168,67 @@ def label_position(p: dc.Position) -> tuple[str, bool]:
     return "unplanned", False
 
 
-def load() -> tuple[list[dc.Position], Decimal, int]:
-    """(positions, net of every imported row, row count). The net includes credits,
-    which belong to no market."""
-    with _db() as con:
-        rows = [dict(zip(COLUMNS, r)) for r in con.execute(f"SELECT {', '.join(COLUMNS)} FROM pnl_rows")]
+def pnl_lots(con) -> tuple[list[dc.Lot], Decimal, int]:
+    """(lots, net of every imported row, row count). The net includes credits, which
+    belong to no market."""
+    rows = [dict(zip(COLUMNS, r)) for r in con.execute(f"SELECT {', '.join(COLUMNS)} FROM pnl_rows")]
     net = sum((Decimal(r["realized_pnl_with_fees_dollars"]) for r in rows), dc.ZERO)
-    positions = dc.group_positions(
-        dc.Lot(ticker=r["market_ticker"], side=r["side"], contracts=Decimal(r["quantity_fp"]),
-               entry_price=Decimal(r["entry_price_dollars"]),
-               fees=Decimal(r["open_fees_dollars"]) + Decimal(r["close_fees_dollars"]),
-               net=Decimal(r["realized_pnl_with_fees_dollars"]),
-               opened=datetime.fromisoformat(r["open_timestamp"]), closed=datetime.fromisoformat(r["close_timestamp"]))
-        for r in rows if r["type"] == "trade")
-    for p in positions:
+    return [dc.Lot(
+        ticker=r["market_ticker"], side=r["side"], contracts=Decimal(r["quantity_fp"]),
+        entry_price=Decimal(r["entry_price_dollars"]),
+        fees=Decimal(r["open_fees_dollars"]) + Decimal(r["close_fees_dollars"]),
+        net=Decimal(r["realized_pnl_with_fees_dollars"]),
+        opened=datetime.fromisoformat(r["open_timestamp"]), closed=datetime.fromisoformat(r["close_timestamp"]),
+    ) for r in rows if r["type"] == "trade"], net, len(rows)
+
+
+def ticket_terms(con) -> list[dc.TicketTerms]:
+    return [dc.TicketTerms(i, t, s, Decimal(n), Decimal(p), datetime.fromisoformat(at)) for i, t, s, n, p, at in
+            con.execute("SELECT id, ticker, side, contracts, price, saved_at FROM tickets WHERE saved_at IS NOT NULL")]
+
+
+def load() -> tuple[list[dc.Position], Decimal, int]:
+    """(positions, net of every imported row, row count). Lots that filled a ticket
+    carry its label and first (blind) probability; they never share a position with
+    fills that had no ticket."""
+    with _db() as con:
+        lots, net, rows = pnl_lots(con)
+        matched = dc.match_tickets(lots, ticket_terms(con))
+        labels = dict(con.execute("SELECT id, label FROM tickets WHERE saved_at IS NOT NULL"))
+        first = first_probs(con)
+    positions = []
+    for label in ("trade", "gamble"):
+        ids = {l: i for l, i in matched if i is not None and labels[i] == label}
+        for p in dc.group_positions(ids):
+            p.label, p.prob = label, first.get(ids[p.lots[0]])
+            positions.append(p)
+    for p in dc.group_positions(l for l, i in matched if i is None):
         p.label, p.after_fact = label_position(p)
-    return positions, net, len(rows)
+        positions.append(p)
+    return sorted(positions, key=lambda p: (p.opened, p.ticker, p.side)), net, rows
+
+
+def first_probs(con) -> dict[int, Decimal]:
+    """Each ticket's last probability entered for its side before its price was
+    shown. Later edits don't count toward calibration."""
+    return {i: Decimal(p) for i, p in con.execute(
+        "SELECT l.ticket_id, l.prob FROM prob_log l JOIN tickets t ON t.id = l.ticket_id AND t.side = l.side "
+        "WHERE NOT l.after_price ORDER BY l.id")}
+
+
+def gamble_spent(season: int, positions: list[dc.Position] | None = None, con=None) -> Decimal:
+    """Bucket used this season: gambles labeled after the fact, plus every saved
+    gamble ticket (its filled part, and the rest while the order can still fill)."""
+    if positions is None:
+        positions = load()[0]
+    used = sum((p.stake + p.fees for p in positions if p.label == "gamble" and p.after_fact
+                and p.opened >= cfg.TRACKING_START and dc.season_of(p.opened) == season), dc.ZERO)
+    import desk_tickets
+    with (contextlib.nullcontext(con) if con else _db()) as c:
+        for t in desk_tickets.saved(c):
+            if t["label"] == "gamble" and dc.season_of(datetime.fromisoformat(t["saved_at"])) == season:
+                used += t["committed"]
+    return used
 
 
 # -- report ---------------------------------------------------------------------------------------
@@ -188,8 +267,7 @@ def report(label: str | None = None, market_type: str | None = None, start: str 
              and (d0 is None or day(p) >= d0) and (d1 is None or day(p) <= d1)]
     trades = dc.performance([p for p in tracked if p.label == "trade"])
     season = dc.season_of(datetime.now(cfg.TZ))
-    gambled = sum((p.stake + p.fees for p in tracked if p.label == "gamble" and dc.season_of(p.opened) == season),
-                  dc.ZERO)
+    gambled = gamble_spent(season, positions)
     return _plain({
         "imported": {"rows": rows, "net": imported_net},
         "tracking_start": cfg.TRACKING_START.date().isoformat(),

@@ -1,6 +1,6 @@
 // ========================================================================
-// DESK module (Trade Desk): performance page and journal of real bets, from
-// Kalshi's realized P&L export (trade_desk.py). Loaded after index.html's main
+// DESK module (Trade Desk): bet tickets (desk_ticket.js), and a performance page
+// and journal of real bets from Kalshi's realized P&L export (trade_desk.py). Loaded after index.html's main
 // script; uses its globals (state, render, escapeHtml, fmtPnl). Every hook is
 // data-desk-* so the app's global click handler never claims a Desk click.
 //
@@ -20,7 +20,7 @@ const css = `
 .dk-btn{font-size:11px;padding:4px 10px;border:1px solid var(--amber-ring);color:var(--amber);cursor:pointer}
 .dk-btn:focus-within{outline:1px solid var(--amber)}
 .dk-filters{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:0 4px 8px}
-.dk-filters .seg button{font-size:11px;padding:4px 10px}
+.dk-bar .seg button,.dk-filters .seg button{font-size:11px;padding:4px 10px}
 .dk-filters select,.dk-filters input{background:var(--bg);border:1px solid var(--head-rule);color:var(--on);font:inherit;font-size:11.5px;padding:3px 6px;color-scheme:dark;min-width:0}
 .dk-filters label{display:flex;align-items:center;gap:5px;font-size:10.5px;color:var(--dim)}
 .dk-allin{display:flex;flex-wrap:wrap;gap:2px 14px;margin:0 4px 8px;padding:7px 10px;border:1px solid var(--amber-ring);background:var(--amber-soft);font-size:11.5px;color:var(--label)}
@@ -40,6 +40,7 @@ const css = `
 @container desk (max-width: 1000px){ .dk-cols{grid-template-columns:minmax(0,1fr)} }
 @container desk (max-width: 520px){
   .dk-tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .dk-bar .seg button{padding:9px 14px}
   .dk-filters .seg{width:100%} .dk-filters .seg button{flex:1;padding:9px 0;font-size:12px}
   .dk-filters select,.dk-filters input{font-size:16px;padding:6px} .dk-filters select{width:100%}
   .dk-btn{padding:9px 14px;font-size:12px}
@@ -47,7 +48,7 @@ const css = `
 document.head.appendChild(Object.assign(document.createElement('style'), { textContent: css }));
 
 const PAGE = 50;
-const dk = { data: null, loading: false, error: null, note: null, seq: 0, all: false,
+const dk = { data: null, loading: false, error: null, note: null, seq: 0, all: false, tab: 'ticket',
   f: { label: 'all', type: '', from: '', to: '' } };
 
 const cls = x => x > 0 ? 'rs-pos' : x < 0 ? 'rs-neg' : '';
@@ -157,6 +158,14 @@ function journalHtml(d) {
 window.renderDesk = function renderDesk() {
   if (state.module !== 'desk') return;
   const el = document.getElementById('deskView'), d = dk.data;
+  const tabs = `<span class="seg">${[['ticket', 'TICKETS'], ['perf', 'PERFORMANCE']].map(([k, n]) => `<button type="button" class="${dk.tab === k ? 'on' : ''}" data-desk-tab="${k}">${n}</button>`).join('')}</span>`;
+  if (dk.tab === 'ticket') {
+    // The ticket redraws itself; the app's own render() must not wipe a half-typed one.
+    if (document.getElementById('dkTicket')) return;
+    el.innerHTML = `<div class="dk-bar"><span class="t">TRADE DESK</span>${tabs}</div><div id="dkTicket"></div>`;
+    deskTicket.mount(document.getElementById('dkTicket'));
+    return;
+  }
   if (!d && !dk.loading && !dk.error) { load(); return; }
   let body = '';
   if (dk.error) body = `<div class="empty" style="color:var(--orange)">${escapeHtml(dk.error)}</div>`;
@@ -167,7 +176,7 @@ window.renderDesk = function renderDesk() {
       <span>Whole import: <b>${usd(d.imported.net)}</b></span></div>`
     + tilesHtml(d) + `<div class="dk-cols"><div class="rs-stack">${breakdownHtml(d)}${calibrationHtml(d)}</div><div class="rs-stack">${progressHtml(d)}</div></div>` + journalHtml(d);
   const top = el.scrollTop;
-  el.innerHTML = `<div class="dk-bar"><span class="t">TRADE DESK</span>
+  el.innerHTML = `<div class="dk-bar"><span class="t">TRADE DESK</span>${tabs}
       <label class="dk-btn">IMPORT P&amp;L<input type="file" class="sr" accept=".csv,.zip" data-desk-file></label>
       ${dk.note ? `<span class="n mono" role="status">${escapeHtml(dk.note)}</span>` : ''}${dk.loading && d ? '<span class="n mono">LOADING…</span>' : ''}</div>${body}`;
   el.scrollTop = top;
@@ -175,7 +184,8 @@ window.renderDesk = function renderDesk() {
 
 const view = document.getElementById('deskView');
 view.addEventListener('click', e => {
-  const l = e.target.closest('[data-desk-label]');
+  const l = e.target.closest('[data-desk-label]'), t = e.target.closest('[data-desk-tab]');
+  if (t && t.dataset.deskTab !== dk.tab) { dk.tab = t.dataset.deskTab; dk.tab === 'perf' ? load() : renderDesk(); return; }
   if (l) { dk.f.label = l.dataset.deskLabel; dk.all = false; load(); }
   else if (e.target.closest('[data-desk-clear]')) { dk.f = { label: 'all', type: '', from: '', to: '' }; dk.all = false; load(); }
   else if (e.target.closest('[data-desk-all]')) { dk.all = true; renderDesk(); }

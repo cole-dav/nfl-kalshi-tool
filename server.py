@@ -65,6 +65,8 @@ from kalshi_markets import MarketIndex
 import bdb_tracking as bdb
 import viz_lab as lab
 import trade_desk as desk
+import desk_sync
+import desk_tickets
 
 SESSION_COOKIE = "sid"
 
@@ -557,8 +559,17 @@ class Handler(BaseHTTPRequestHandler):
             self._send_file(os.path.join(STATIC_DIR, "lab.js"), "text/javascript; charset=utf-8")
             return
 
-        if parsed.path == "/static/desk.js":
-            self._send_file(os.path.join(STATIC_DIR, "desk.js"), "text/javascript; charset=utf-8")
+        if parsed.path in ("/static/desk.js", "/static/desk_ticket.js"):
+            self._send_file(os.path.join(STATIC_DIR, os.path.basename(parsed.path)), "text/javascript; charset=utf-8")
+            return
+
+        if parsed.path in ("/api/desk/games", "/api/desk/markets", "/api/desk/tickets"):
+            arg = lambda k: (parse_qs(parsed.query).get(k) or [""])[0].strip().upper()
+            self._desk_call({
+                "/api/desk/games": desk_tickets.games,
+                "/api/desk/markets": lambda: desk_tickets.markets(arg("game"), arg("series")),
+                "/api/desk/tickets": lambda: {**desk_tickets.overview(), "can_sync": self._desk_client() is not None},
+            }[parsed.path])
             return
 
         if parsed.path == "/api/desk/performance":
@@ -744,6 +755,60 @@ class Handler(BaseHTTPRequestHandler):
             except desk.BadExport as e:
                 self._send_json({"error": str(e)}, status=400)
 
+    def _desk_client(self):
+        """The owner's env key, for direct local use only (never a visitor's login)."""
+        return sessions.default_client() if self._is_direct_local() else None
+
+    def _desk_call(self, fn):
+        try:
+            self._send_json(fn())
+        except desk_tickets.Blocked as e:
+            self._send_json({"error": str(e), "blocks": [b.rule for b in e.blocks]}, status=409)
+        except (desk_tickets.TicketError, desk_tickets.dc.UnknownFee) as e:
+            self._send_json({"error": str(e)}, status=400)
+        except desk_sync.SyncUnavailable as e:
+            self._send_json({"error": str(e)}, status=403)
+        except Exception as e:
+            resp = getattr(e, "response", None)
+            if resp is None:
+                traceback.print_exc()
+            self._send_json({"error": f"Kalshi answered {resp.status_code}; try again in a moment" if resp is not None
+                             else "something went wrong; try again"}, status=502)
+
+    def _desk_post(self, action: str):
+        """Ticket steps (desk_tickets.py). None of them can reach an order endpoint.
+        JSON type required for the same cross-site reason as _desk_import."""
+        if (self.headers.get("Content-Type") or "").split(";")[0].strip() != "application/json":
+            self._send_json({"error": "send JSON"}, status=415)
+            return
+        try:
+            b = self._read_json()
+            if not isinstance(b, dict):
+                raise ValueError
+        except ValueError:
+            self._send_json({"error": "body must be a JSON object"}, status=400)
+            return
+        tid = b.get("id")
+        actions = {
+            "lock": lambda: desk_tickets.lock(b.get("ticker"), b.get("side"), b.get("prob")),
+            "prob": lambda: desk_tickets.change_prob(tid, b.get("prob")),
+            "quote": lambda: desk_tickets.quote(tid, b.get("price"), b.get("contracts")),
+            "save": lambda: desk_tickets.save(tid, b.get("price"), b.get("contracts"), b.get("label"),
+                                              b.get("taker_ok")),
+            "discard": lambda: desk_tickets.discard(tid),
+            "status": lambda: desk_tickets.set_status(tid, b.get("filled"), b.get("expired")),
+            "sync": lambda: desk_sync.sync(self._desk_client()) if self._desk_client() else self._no_sync(),
+        }
+        if action not in actions:
+            self._send_json({"error": "not found"}, status=404)
+        elif action not in ("lock", "sync") and type(tid) is not int:
+            self._send_json({"error": "missing ticket id"}, status=400)
+        else:
+            self._desk_call(actions[action])
+
+    def _no_sync(self):
+        raise desk_sync.SyncUnavailable("Kalshi sync only works on the owner's machine with a read-only key set up.")
+
     def _require_session_client(self):
         """Returns the visiting session's Kalshi client, or sends a 401 and
         returns None. Used to gate every account-scoped action (positions,
@@ -822,6 +887,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/desk/import":
             self._desk_import()
+            return
+        if parsed.path.startswith("/api/desk/"):
+            self._desk_post(parsed.path[len("/api/desk/"):])
             return
 
         try:

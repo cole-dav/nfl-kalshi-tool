@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 import re
 import statistics
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Iterable, Sequence
@@ -365,6 +365,63 @@ class Position:
     @property
     def r(self) -> float:
         return float(self.net / self.stake)
+
+
+@dataclass(frozen=True)
+class TicketTerms:
+    """What a saved ticket allows a fill to match: same market and side, bought at or
+    under the limit, after the ticket was saved."""
+    id: int
+    ticker: str
+    side: str
+    contracts: Decimal
+    limit: Decimal
+    saved_at: datetime
+
+
+def match_tickets(lots: Iterable[Lot], tickets: Iterable[TicketTerms]) -> list[tuple[Lot, int | None]]:
+    """Assign each lot to a ticket id, oldest fill to oldest ticket, up to the
+    ticket's contracts. A lot bigger than what's left on its ticket is split; the
+    excess has no ticket (None = unplanned)."""
+    tickets = sorted(tickets, key=lambda t: (t.saved_at, t.id))
+    left = {t.id: t.contracts for t in tickets}
+    out: list[tuple[Lot, int | None]] = []
+    for lot in sorted(lots, key=lambda l: (l.opened, l.ticker, l.side)):
+        for t in tickets:
+            if not left[t.id] or (t.ticker, t.side) != (lot.ticker, lot.side):
+                continue
+            if lot.opened < t.saved_at or lot.entry_price > t.limit:
+                continue
+            take = min(left[t.id], lot.contracts)
+            left[t.id] -= take
+            if take == lot.contracts:
+                out.append((lot, t.id))
+                lot = None
+                break
+            share = take / lot.contracts
+            part = replace(lot, contracts=take, fees=lot.fees * share, net=lot.net * share)
+            out.append((part, t.id))
+            lot = replace(lot, contracts=lot.contracts - take, fees=lot.fees - part.fees, net=lot.net - part.net)
+        if lot is not None:
+            out.append((lot, None))
+    return out
+
+
+def opening_fills(fills: Iterable[Lot]) -> list[Lot]:
+    """Fills without the ones that closed a position. Kalshi reports selling YES as a
+    NO fill, so contracts opposite to what's held close it instead of being a new bet."""
+    held: dict[str, dict[str, Decimal]] = {}
+    out = []
+    for f in sorted(fills, key=lambda f: f.opened):
+        h = held.setdefault(f.ticker, {"yes": ZERO, "no": ZERO})
+        other = "no" if f.side == "yes" else "yes"
+        closing = min(h[other], f.contracts)
+        h[other] -= closing
+        opened = f.contracts - closing
+        h[f.side] += opened
+        if opened:
+            out.append(replace(f, contracts=opened, fees=f.fees * opened / f.contracts))
+    return out
 
 
 def group_positions(lots: Iterable[Lot]) -> list[Position]:

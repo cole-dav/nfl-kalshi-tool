@@ -130,6 +130,12 @@ cancels orders.
 - `desk_calc.py`: fees, edge, sizing, rule checks and statistics; no I/O.
 - `trade_desk.py` + `static/desk.js`: Kalshi realized-P&L import (`.csv` or its
   `.zip`), the report and the page.
+- `desk_tickets.py` + `static/desk_ticket.js`: bet tickets. The server returns no
+  price until a probability is locked, and re-runs every rule when a ticket is saved.
+- `desk_orders.py`: the one place an order would be submitted. Only a manual
+  version (copy and paste) exists.
+- `desk_sync.py`: read-only fills and positions from Kalshi. Localhost only, with
+  `KALSHI_DEFAULT_LOGIN=1` and an env key whose only scope is read; it refuses others.
 - Data lives in `data/desk/desk.sqlite3` (gitignored, in the nightly backup;
   `DESK_DB_PATH` overrides it). Re-importing an overlapping export adds only new rows.
 - There is no login: anyone who opens `/desk` can read and import. The rail
