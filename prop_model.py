@@ -21,6 +21,11 @@ Distributions:
     TDs / INTs: Poisson; anytime TD uses TD share x implied team TDs
         (drives/game x TD-drive rate, offense vs defense allowed)
 
+Trained model: for players with a real role, prop_ml's regression (fitted on
+2019+ player-games, walk-forward tested) replaces the projection and the
+spread above; the hand-set formula is the fallback. PROP_MODEL=legacy turns
+the trained model off.
+
 Market blend: the same distribution family is also fitted to the Kalshi
 ladder mids (location only). The final location is a geometric blend,
 model weight <= MODEL_WEIGHT scaled by sample quality, so edges reflect where
@@ -30,6 +35,7 @@ the model disagrees without letting a thin early-season sample run wild.
 from __future__ import annotations
 
 import math
+import os
 import threading
 import time
 import traceback
@@ -440,7 +446,7 @@ def game_context(ev) -> GameContext:
                     reasons.append(f"{opp} run D {'soft' if zr > 0 else 'tough'} (EPA/rush z {zr:+.1f})")
                 inv = 2 - script
                 mult *= inv if fam in ("RSHATT", "RSHYDS") else 1.0
-            if fam in ("PASSYDS", "RECYDS", "RSHYDS", "REC", "PASSCOMP", "PASSATT", "RSHATT"):
+            if fam in ("PASSYDS", "RECYDS", "RSHYDS", "REC", "RSHATT"):  # not attempts: favorites throw less
                 mult *= r ** 0.35
             if fam in ("PASSTDS", "TD"):
                 mult *= r
@@ -520,8 +526,9 @@ def resolve_gsis(player_id: str, name: str | None, team: str | None) -> tuple[st
 
 
 def project(player_id: str, name: str | None, team: str | None, family: str, ctx: GameContext,
-            ladder: list[tuple[float, float, float]]) -> PlayerProp:
-    """Model mean + market-fitted mean -> blended StatDist for one player-stat."""
+            ladder: list[tuple[float, float, float]], trained: dict | None = None) -> PlayerProp:
+    """Model mean + market-fitted mean -> blended StatDist for one player-stat.
+    trained: prop_ml.project_game's output for this event."""
     reasons: list[str] = []
     gsis, pos = resolve_gsis(player_id, name, team)
     hist = player_history(gsis) if gsis else None
@@ -574,9 +581,19 @@ def project(player_id: str, name: str | None, team: str | None, family: str, ctx
                     if lam_team:
                         model_mean = share * lam_team
                         reasons.append(f"TD share {share:.0%} x {lam_team:.2f} implied {team} TDs")
+    ml_fit = (trained or {}).get((gsis, family))
+    if ml_fit is not None:
+        model_mean, cv, p0, var_ratio = (ml_fit["mean"], ml_fit.get("cv"), ml_fit.get("p0", 0.0),
+                                         ml_fit.get("var_ratio"))
+        base_note = [r for r in reasons if r.startswith("baseline")]
+        reasons = [f"trained model: {model_mean:.1f}"]
+        if base_note:
+            reasons.append(base_note[0].rsplit(" x", 1)[0])
     if name and ctx.injuries.get(_norm_name(name)):
         st = ctx.injuries[_norm_name(name)]
         im = INJURY_MULT.get(st, 1.0)
+        if ml_fit is not None and st == "Questionable":
+            im = 1.0    # already a feature of the trained model
         if model_mean is not None:
             model_mean *= im
         reasons.append(f"injury report: {st}" + (f" (x{im:.2f})" if im != 1 else ""))
@@ -613,6 +630,45 @@ _props_cache: dict[str, tuple[float, float, dict]] = {}
 _props_lock = threading.Lock()
 
 
+_ml_cache: dict[tuple, tuple[float, dict]] = {}
+
+
+def trained_projections(ev, groups: dict[tuple[str, str], list[dict]], ctx: GameContext) -> dict:
+    """prop_ml projections for the event's players ({} -> hand-set formula)."""
+    if os.environ.get("PROP_MODEL", "").lower() == "legacy" or not ev.nflverse.get("game_id"):
+        return {}
+    try:
+        import prop_ml
+        players, qbs = {}, {}
+        for (pid, fam), ms in groups.items():
+            team = ms[0].get("team_code")
+            gsis, pos = resolve_gsis(pid, ms[0].get("player_name"), team)
+            if not gsis or team not in (ev.home, ev.away):
+                continue
+            nv = nd.kalshi_to_nflverse_team(team)
+            players[gsis] = (nv, pos)
+            if pos == "QB" and fam in ("PASSYDS", "PASSATT", "PASSCOMP", "PASSTDS"):
+                vol = sum(m.get("volume") or 0 for m in ms)
+                qbs.setdefault(nv, {}).setdefault(gsis, 0.0)
+                qbs[nv][gsis] += vol
+        starters = {t: max(v, key=v.get) for t, v in qbs.items()}   # the QB Kalshi's passing props trade on
+        wx = _weather(ev) or {}
+        key = (ev.nflverse["game_id"], round(ev.model.mu_m * 2) / 2, round(ev.model.mu_t * 2) / 2,
+               tuple(sorted(players)), tuple(sorted(starters.items())), ctx.wind_mph, tuple(sorted(ctx.injuries.items())))
+        hit = _ml_cache.get(key)
+        if hit and time.time() - hit[0] < 1800:
+            return hit[1]
+        out = prop_ml.project_game(ev.nflverse["game_id"], players, starters, key[1], key[2], ctx.wind_mph,
+                                   wx.get("temperature_f"))
+        for k in [k for k, v in list(_ml_cache.items()) if time.time() - v[0] > 1800]:
+            _ml_cache.pop(k, None)
+        _ml_cache[key] = (time.time(), out)
+        return out
+    except Exception:
+        traceback.print_exc()
+        return {}
+
+
 def event_props(ev) -> dict[tuple[str, str], PlayerProp]:
     """{(player_id, family): PlayerProp} for every player prop ladder in the event.
     Cached per event for PROPS_TTL, refit if the event's quotes were reloaded."""
@@ -629,6 +685,7 @@ def event_props(ev) -> dict[tuple[str, str], PlayerProp]:
     for m in ev.markets:
         if m["kind"] == "player" and m.get("player_id") and m.get("threshold") is not None:
             groups.setdefault((m["player_id"], m["family"]), []).append(m)
+    trained = trained_projections(ev, groups, ctx)
     out = {}
     for (pid, fam), ms in groups.items():
         ladder = []
@@ -637,7 +694,8 @@ def event_props(ev) -> dict[tuple[str, str], PlayerProp]:
             if p is not None and w > 0:
                 ladder.append((m["threshold"], p, w))
         try:
-            out[(pid, fam)] = project(pid, ms[0].get("player_name"), ms[0].get("team_code"), fam, ctx, ladder)
+            out[(pid, fam)] = project(pid, ms[0].get("player_name"), ms[0].get("team_code"), fam, ctx, ladder,
+                                       trained)
         except Exception as e:
             traceback.print_exc()
             base = base_dist(fam, 1.0)
