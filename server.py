@@ -24,6 +24,8 @@ Serves static/index.html at / and JSON at /api/player?name=<player name>.
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import math
 import os
@@ -78,6 +80,7 @@ TTL_NEWS = 30 * 60
 TTL_STATIC = 60 * 60   # player list, game logs, video index
 SLATE_REFRESH_SECONDS = 30
 TTL_HISTORY = 60      # /api/history, /api/movers (recorded prices; see odds_history.py)
+MAX_WEEK = 22         # Super Bowl
 HISTORY_MIN_HOURS, HISTORY_MAX_HOURS, HISTORY_MAX_TICKERS = 1, 24 * 14, 20
 _TICKER_RE = re.compile(r"^[A-Z0-9][A-Z0-9._-]{0,99}$")
 
@@ -111,6 +114,15 @@ _chat_lock = threading.Lock()
 # /healthz: process start, and when the slate refresher last finished a pass.
 _STARTED_AT = time.time()
 _slate_pass_at: float | None = None
+
+
+# Bodies are leg lists, a chat message with the slip, or a private key.
+MAX_BODY_BYTES = 256 * 1024
+SOCKET_TIMEOUT = 30  # seconds one read/write may stall; building a response doesn't count
+
+
+class BodyTooLarge(ValueError):
+    pass
 
 
 def _cache_warmer():
@@ -221,6 +233,16 @@ def _player_warmer():
         time.sleep(max(30.0, WARM_PASS_SECONDS - elapsed))
 
 
+def _week_param(qs: dict) -> int | None:
+    """?week=N, or None (the current week) when it's missing or not an NFL
+    week, so made-up weeks don't each become a cached page."""
+    try:
+        week = int((qs.get("week") or [""])[0])
+    except ValueError:
+        return None
+    return week if 1 <= week <= MAX_WEEK else None
+
+
 def _movers(hours: float, kind: str, limit: int) -> dict:
     """Biggest line moves among this week's games, labeled with the matchup."""
     games = snap.get("week:current", lambda: wo.build_week_overview(None), TTL_LIVE).get("games") or []
@@ -250,7 +272,49 @@ def _sanitize(obj):
     return obj
 
 
+GZIP_MIN_BYTES = 1024
+
+
+class Encoded:
+    """A JSON body ready to send. Large ones are kept only gzipped: that's
+    what Cloudflare and browsers take, and it keeps the snapshots small."""
+    __slots__ = ("data", "gzipped")
+
+    def __init__(self, payload):
+        body = json.dumps(_sanitize(payload), default=str).encode("utf-8")
+        self.gzipped = len(body) >= GZIP_MIN_BYTES
+        self.data = gzip.compress(body, 5, mtime=0) if self.gzipped else body
+
+
+def _snapshot(key: str, build, ttl: float) -> Encoded:
+    """snap.get for a payload that goes straight to _send_json."""
+    return snap.get_encoded(key, build, ttl, Encoded)
+
+
+_static_files: dict[str, tuple] = {}  # path -> (mtime_ns, size, body, gzipped, etag)
+
+
+def _static_file(path: str) -> tuple[bytes, bytes, str]:
+    """(body, gzipped body, ETag), re-read when the file changes on disk."""
+    st = os.stat(path)
+    hit = _static_files.get(path)
+    if hit is None or hit[:2] != (st.st_mtime_ns, st.st_size):
+        with open(path, "rb") as f:
+            body = f.read()
+        # Weak: the same tag covers both encodings, and Cloudflare re-compresses.
+        etag = f'W/"{hashlib.sha256(body).hexdigest()[:20]}"'
+        hit = _static_files[path] = (st.st_mtime_ns, st.st_size, body, gzip.compress(body, 9, mtime=0), etag)
+    return hit[2:]
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    tags = [t.strip().removeprefix("W/") for t in (if_none_match or "").split(",")]
+    return "*" in tags or etag.removeprefix("W/") in tags
+
+
 class Handler(BaseHTTPRequestHandler):
+    timeout = SOCKET_TIMEOUT  # applied to the socket by StreamRequestHandler
+
     def log_message(self, fmt, *args):
         sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
 
@@ -309,13 +373,25 @@ class Handler(BaseHTTPRequestHandler):
                 _chat_counts[key] = used + 1
         return True
 
-    def _send_json(self, payload: dict, status: int = 200, set_cookie: str | None = None,
+    def _send_json(self, payload: dict | Encoded, status: int = 200, set_cookie: str | None = None,
                    cache: str = CACHE_PRIVATE, headers: dict | None = None):
-        body = json.dumps(_sanitize(payload), default=str).encode("utf-8")
+        encoding = None
+        if isinstance(payload, Encoded):
+            body = payload.data
+            if payload.gzipped and self._accepts_gzip():
+                encoding = "gzip"
+            elif payload.gzipped:
+                body = gzip.decompress(body)
+        else:
+            body = json.dumps(_sanitize(payload), default=str).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache if status == 200 and set_cookie is None else CACHE_PRIVATE)
+        if isinstance(payload, Encoded):
+            self.send_header("Vary", "Accept-Encoding")
+        if encoding:
+            self.send_header("Content-Encoding", encoding)
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         if set_cookie is not None:
@@ -326,23 +402,39 @@ class Handler(BaseHTTPRequestHandler):
     def _send_snapshot(self, key: str, build, ttl: float, cache: str = CACHE_LIVE):
         """Serve snapshot `key`. X-Snapshot-Age tells the UI how old it is; a
         stale one (rebuilding in the background) gets a short CDN lifetime."""
-        data = snap.get(key, build, ttl)
+        data = _snapshot(key, build, ttl)
         age = snap.age(key) or 0.0
         self._send_json(data, cache=CACHE_STALE if age >= ttl else cache,
                         headers={"X-Snapshot-Age": str(int(age))})
 
+    def _accepts_gzip(self) -> bool:
+        for part in (self.headers.get("Accept-Encoding") or "").lower().split(","):
+            name, _, params = part.partition(";")
+            if name.strip() == "gzip":
+                return params.replace(" ", "") not in ("q=0", "q=0.0", "q=0.00", "q=0.000")
+        return False
+
     def _send_file(self, path: str, content_type: str, cache: str = "no-cache"):
+        """no-cache means revalidate, so a repeat visit costs a 304, not the file."""
         try:
-            with open(path, "rb") as f:
-                body = f.read()
+            body, gz, etag = _static_file(path)
         except FileNotFoundError:
             self.send_response(404)
             self.end_headers()
             return
-        self.send_response(200)
+        fresh = _etag_matches(self.headers.get("If-None-Match"), etag)
+        self.send_response(304 if fresh else 200)
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", cache)
+        self.send_header("Vary", "Accept-Encoding")
+        if fresh:
+            self.end_headers()
+            return
+        if self._accepts_gzip():
+            body = gz
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", cache)
         self.end_headers()
         self.wfile.write(body)
 
@@ -391,8 +483,11 @@ class Handler(BaseHTTPRequestHandler):
             if not gsis_id:
                 self._send_json({"error": "missing 'id' query param"}, status=400)
                 return
+            if not nd.is_log_season(season):  # every season asked for stays in memory
+                self._send_json({"error": f"'season' must be within the last {nd.GAME_LOG_SEASONS} seasons"}, status=400)
+                return
             try:
-                data = snap.get(f"gamelog:{gsis_id}:{season}", lambda: {
+                data = _snapshot(f"gamelog:{gsis_id}:{season}", lambda: {
                     "season": season, "games": vi.attach_to_game_log(gsis_id, nd.player_game_log(gsis_id, season))},
                     TTL_STATIC)
                 self._send_json(data, cache=CACHE_SLOW)
@@ -407,7 +502,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": "missing 'team' query param"}, status=400)
                 return
             try:
-                self._send_json(snap.get("videos:" + team, lambda: vi.team_season_videos(
+                self._send_json(_snapshot("videos:" + team, lambda: vi.team_season_videos(
                     nd.kalshi_to_nflverse_team(team)), TTL_STATIC), cache=CACHE_SLOW)
             except Exception as e:
                 traceback.print_exc()
@@ -420,7 +515,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": "'week' must be a number"}, status=400)
                 return
             try:
-                self._send_json(snap.get("videos:reel:" + (wk or "latest"), lambda: vi.week_reel(
+                self._send_json(_snapshot("videos:reel:" + (wk or "latest"), lambda: vi.week_reel(
                     week=int(wk) if wk else None), TTL_STATIC), cache=CACHE_SLOW)
             except Exception as e:
                 traceback.print_exc()
@@ -429,7 +524,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/players":
             try:
-                self._send_json(snap.get("players", lambda: {"players": nd.all_player_names()}, TTL_STATIC),
+                self._send_json(_snapshot("players", lambda: {"players": nd.all_player_names()}, TTL_STATIC),
                                 cache=CACHE_SLOW)
             except Exception as e:
                 traceback.print_exc()
@@ -438,7 +533,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/player_volume":
             try:
-                self._send_json(snap.get("player_volume", pvol.player_volume_cached, TTL_VOLUME), cache=CACHE_LIVE)
+                self._send_json(_snapshot("player_volume", pvol.player_volume_cached, TTL_VOLUME), cache=CACHE_LIVE)
             except Exception as e:
                 traceback.print_exc()
                 self._send_json({"error": f"volume lookup failed: {e}"}, status=502)
@@ -451,7 +546,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": "missing 'name' query param"}, status=400)
                 return
             try:
-                self._send_json(snap.get("news:" + name.lower(), lambda: {
+                self._send_json(_snapshot("news:" + name.lower(), lambda: {
                     "name": name, "items": inj.player_injury_news(name)}, TTL_NEWS), cache=CACHE_SLOW)
             except Exception as e:
                 traceback.print_exc()
@@ -460,9 +555,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/week":
             try:
-                week = (parse_qs(parsed.query).get("week") or [""])[0].strip()
-                if week.isdigit():
-                    self._send_snapshot(f"week:{int(week)}", lambda: wo.build_week_overview(int(week)), TTL_LIVE)
+                week = _week_param(parse_qs(parsed.query))
+                if week is not None:
+                    self._send_snapshot(f"week:{week}", lambda: wo.build_week_overview(week), TTL_LIVE)
                 else:
                     self._send_snapshot("week:current", lambda: wo.build_week_overview(None), TTL_LIVE)
             except Exception as e:
@@ -485,8 +580,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/feed/grades":
             # Graded bets for one week, sliced by model / prompt version / market, with review verdicts.
-            week = (parse_qs(parsed.query).get("week") or [""])[0].strip()
-            self._send_json(wf.grades(int(week) if week.isdigit() else None))
+            self._send_json(wf.grades(_week_param(parse_qs(parsed.query))))
             return
 
         if parsed.path in ("/api/feed/audit", "/api/feed/review"):
@@ -503,8 +597,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if parsed.path in ("/api/feed", "/api/week_injuries"):
-            week = (parse_qs(parsed.query).get("week") or [""])[0].strip()
-            week = int(week) if week.isdigit() else None
+            week = _week_param(parse_qs(parsed.query))
             key = f"week:{week}" if week is not None else "week:current"
             try:
                 overview = snap.get(key, lambda: wo.build_week_overview(week), TTL_LIVE)
@@ -525,7 +618,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": "missing 'team' query param"}, status=400)
                 return
             try:
-                data = snap.get("teamnext:" + team, lambda: {"team": team, "game": wo.find_team_next_game(team)}, TTL_LIVE)
+                data = _snapshot("teamnext:" + team, lambda: {"team": team, "game": wo.find_team_next_game(team)}, TTL_LIVE)
                 self._send_json(data, cache=CACHE_LIVE)
             except Exception as e:
                 traceback.print_exc()
@@ -564,7 +657,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": "missing 'name' query param"}, status=400)
                 return
             try:
-                self._send_json(snap.get(f"ngs:{gsis}:{name.lower()}", lambda: lab.player_ngs(gsis or None, name),
+                self._send_json(_snapshot(f"ngs:{gsis}:{name.lower()}", lambda: lab.player_ngs(gsis or None, name),
                                          TTL_STATIC), cache=CACHE_SLOW)
             except Exception as e:
                 traceback.print_exc()
@@ -618,7 +711,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": "bad 'min_edge' query param"}, status=400)
                 return
             min_edge = round(min_edge, 3)
-            self._engine_call(lambda: snap.get(f"edges:{event}:{kind}:{min_edge}",
+            self._engine_call(lambda: _snapshot(f"edges:{event}:{kind}:{min_edge}",
                                                lambda: engine.edges(event, min_edge, kind), TTL_LIVE),
                               cache=CACHE_LIVE)
             return
@@ -668,7 +761,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         key, build = builds[route]
         try:
-            self._send_json(snap.get(key, build, TTL_STATIC), cache=CACHE_SLOW)
+            self._send_json(_snapshot(key, build, TTL_STATIC), cache=CACHE_SLOW)
         except ValueError as e:
             self._send_json({"error": str(e)}, status=404)
         except Exception as e:
@@ -710,9 +803,26 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"error": f"history lookup failed: {e}"}, status=500)
 
     def _read_json(self) -> dict:
+        """The JSON object in the body ({} if empty). ValueError on anything else."""
         length = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(length) if length else b"{}"
-        return json.loads(raw or b"{}")
+        if length < 0:
+            raise ValueError("negative Content-Length")
+        if length > MAX_BODY_BYTES:
+            raise BodyTooLarge
+        body = json.loads(self.rfile.read(length) or b"{}")
+        if not isinstance(body, dict):
+            raise ValueError("body must be a JSON object")
+        return body
+
+    def _read_json_or_reject(self) -> dict | None:
+        """The body, or None after answering 400/413."""
+        try:
+            return self._read_json()
+        except BodyTooLarge:
+            self._send_json({"error": f"body is over {MAX_BODY_BYTES // 1024} KB"}, status=413)
+        except (ValueError, RecursionError):
+            self._send_json({"error": "body must be a JSON object"}, status=400)
+        return None
 
     def _require_session_client(self):
         """Returns the visiting session's Kalshi client, or sends a 401 and
@@ -764,10 +874,8 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
 
         if parsed.path == "/api/login":
-            try:
-                body = self._read_json()
-            except (ValueError, json.JSONDecodeError):
-                self._send_json({"error": "body must be JSON"}, status=400)
+            body = self._read_json_or_reject()
+            if body is None:
                 return
             api_key_id = str(body.get("api_key_id") or "").strip()
             private_key_pem = str(body.get("private_key_pem") or "").strip()
@@ -790,10 +898,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": True}, set_cookie=f"{SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
             return
 
-        try:
-            body = self._read_json()
-        except (ValueError, json.JSONDecodeError):
-            self._send_json({"error": "body must be JSON"}, status=400)
+        body = self._read_json_or_reject()
+        if body is None:
             return
         legs = body.get("legs") or []
 

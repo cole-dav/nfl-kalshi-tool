@@ -28,7 +28,7 @@ from __future__ import annotations
 import os
 from concurrent.futures import ThreadPoolExecutor
 
-from kalshi_book import KalshiClient, public_get
+from kalshi_book import KalshiClient, public_get, valid_ticker
 
 # Most NFL combo volume sits in CROSSCATEGORY-R; the others are overflow
 # shards / alternates with the same NFL event list.
@@ -41,6 +41,9 @@ PREFERRED_COLLECTIONS = (
 # Placing a combo is real money and the RFQ accept-side semantics are only
 # loosely documented, so accepting quotes is opt-in.
 ACCEPT_ENABLED = os.environ.get("KALSHI_ENABLE_COMBO_ACCEPT") == "1"
+
+# Each leg costs a request from the Kalshi budget every visitor shares.
+MAX_LEGS = 25
 
 
 class ComboError(Exception):
@@ -151,10 +154,17 @@ def validate(legs: list[dict]) -> dict:
     issues, the collection to use, fresh prices, and independent parlay math.
 
     Uses only public market data, so it works without Kalshi credentials."""
+    if not isinstance(legs, list) or not all(isinstance(l, dict) for l in legs):
+        raise ComboError("legs must be a list of {market_ticker, side}")
     legs = [
-        {"market_ticker": l["market_ticker"], "side": (l.get("side") or "yes").lower()}
+        {"market_ticker": l["market_ticker"], "side": str(l.get("side") or "yes").lower()}
         for l in legs if l.get("market_ticker")
     ]
+    if len(legs) > MAX_LEGS:
+        raise ComboError(f"at most {MAX_LEGS} legs")
+    for l in legs:
+        if not valid_ticker(l["market_ticker"]):
+            raise ComboError(f"bad market ticker: {str(l['market_ticker'])[:60]!r}")
     issues: list[dict] = []
 
     def fetch(t):

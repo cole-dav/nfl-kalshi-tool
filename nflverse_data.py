@@ -286,25 +286,51 @@ def load_coordinators() -> dict:
 # -- player / team resolution -------------------------------------------------
 
 
+class _RosterIndex:
+    """Lookups over one roster frame's active players. Positions are row
+    numbers in `active`; the first row wins, as in the roster's order."""
+
+    def __init__(self, rosters: pd.DataFrame):
+        self.source = rosters
+        self.active = rosters[rosters["status"].isin(["ACT", "RES"])]
+        self.names = [_normalize_name(n) if isinstance(n, str) else "" for n in self.active["full_name"]]
+        self.by_name: dict[str, int] = {}
+        for i, n in enumerate(self.names):
+            if n:
+                self.by_name.setdefault(n, i)
+        self.by_sportradar: dict[str, int] = {}
+        for i, sid in enumerate(self.active["sportradar_id"]):
+            if isinstance(sid, str):
+                self.by_sportradar.setdefault(sid, i)
+
+
+_roster_indexes: dict[int, _RosterIndex] = {}  # season -> index of the frame it was built from
+
+
+def _roster_index(season: int | None) -> _RosterIndex:
+    season = season or current_season()
+    rosters = load_rosters(season)
+    idx = _roster_indexes.get(season)
+    if idx is None or idx.source is not rosters:  # first use, or the roster was refetched
+        idx = _roster_indexes[season] = _RosterIndex(rosters)
+    return idx
+
+
 def find_player_in_roster(
     name: str | None = None, sportradar_id: str | None = None, season: int | None = None
 ) -> pd.Series | None:
-    rosters = load_rosters(season)
-    active = rosters[rosters["status"].isin(["ACT", "RES"])]
-    if sportradar_id:
-        match = active[active["sportradar_id"] == sportradar_id]
-        if not match.empty:
-            return match.iloc[0]
+    idx = _roster_index(season)
+    if sportradar_id and sportradar_id in idx.by_sportradar:
+        return idx.active.iloc[idx.by_sportradar[sportradar_id]]
     if name:
         norm = _normalize_name(name)
-        cand = active[active["full_name"].apply(_normalize_name) == norm]
-        if not cand.empty:
-            return cand.iloc[0]
+        if norm in idx.by_name:
+            return idx.active.iloc[idx.by_name[norm]]
         # fallback: last name substring match
         last = norm.split()[-1] if norm else ""
-        cand = active[active["full_name"].apply(lambda n: last in _normalize_name(n))]
+        cand = [i for i, n in enumerate(idx.names) if last in n]
         if len(cand) == 1:
-            return cand.iloc[0]
+            return idx.active.iloc[cand[0]]
     return None
 
 
@@ -532,7 +558,15 @@ GAME_LOG_STAT_COLS = [
 ]
 
 
-def player_log_seasons(rookie_year, max_back: int = 10) -> list[int]:
+GAME_LOG_SEASONS = 10  # how far back game logs go; each season held costs ~35 MB
+
+
+def is_log_season(season: int) -> bool:
+    cur = current_season()
+    return cur - GAME_LOG_SEASONS < season <= cur
+
+
+def player_log_seasons(rookie_year, max_back: int = GAME_LOG_SEASONS) -> list[int]:
     """Seasons worth offering in a player's game log, newest first."""
     cur = current_season()
     try:

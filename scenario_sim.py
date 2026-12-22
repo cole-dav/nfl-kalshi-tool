@@ -32,8 +32,11 @@ import numpy as np
 
 import fair_value as fv
 import prop_model as pm
+from kalshi_book import valid_ticker
 
 N_SIMS = 20_000
+MAX_LEGS = 200            # the UI re-prices every bookmark plus the slip in one call
+MAX_UNMODELLED = 25       # legs priced by their own Kalshi request (see _fetch_unmodelled)
 
 PASS_LOAD = {"PASSYDS": 0.85, "PASSCOMP": 0.85, "PASSATT": 0.85, "RECYDS": 0.55, "REC": 0.5, "LONGREC": 0.35}
 RUSH_LOAD = {"RSHYDS": 0.6, "RSHATT": 0.65, "LONGRSH": 0.35}
@@ -276,14 +279,16 @@ def _leg_view(m: dict, side: str, fair_yes: float | None) -> dict:
 def _normalize_legs(legs) -> list[dict]:
     if not isinstance(legs, list) or not legs:
         raise ScenarioError("legs must be a non-empty list of {market_ticker, side}")
+    if len(legs) > MAX_LEGS:
+        raise ScenarioError(f"at most {MAX_LEGS} legs")
     out = []
     for l in legs:
-        if not isinstance(l, dict) or not l.get("market_ticker"):
-            raise ScenarioError(f"bad leg: {l!r}")
+        if not isinstance(l, dict) or not valid_ticker(l.get("market_ticker")):
+            raise ScenarioError(f"bad leg: {str(l)[:100]}")
         side = str(l.get("side") or "yes").lower()
         if side not in ("yes", "no"):
             raise ScenarioError(f"side must be yes or no: {l!r}")
-        out.append({"market_ticker": str(l["market_ticker"]).upper(), "side": side})
+        out.append({"market_ticker": l["market_ticker"].upper(), "side": side})
     return out
 
 
@@ -350,6 +355,7 @@ def price_legs(legs: list[dict], scenario: dict | list | None = None) -> dict:
     joint: float | None = 1.0
     indep: float | None = 1.0
     scenario_applied = False
+    unmodelled: dict[str, dict | None] = {}
     for suffix, idxs in by_event.items():
         ev = events.get(suffix)
         ok = not isinstance(ev, Exception) and ev is not None
@@ -366,13 +372,20 @@ def price_legs(legs: list[dict], scenario: dict | list | None = None) -> dict:
         hits, sim_marg, fairs = [], [], []
         for i in idxs:
             l = legs[i]
-            m = tick.get(l["market_ticker"]) or _fetch_unmodelled(l["market_ticker"])
+            t = l["market_ticker"]
+            m = tick.get(t)
+            skipped = False
+            if m is None:
+                if t not in unmodelled and len(unmodelled) < MAX_UNMODELLED:
+                    unmodelled[t] = _fetch_unmodelled(t)
+                m, skipped = unmodelled.get(t), t not in unmodelled
             if m is None or m.get("status") not in (None, "active", "open"):
                 views[i] = {"market_ticker": l["market_ticker"], "side": l["side"], "title": (m or {}).get("title"),
                             "event_ticker": (m or {}).get("event_ticker"), "yes_bid": (m or {}).get("yes_bid"),
                             "yes_ask": (m or {}).get("yes_ask"), "fair": None, "cost": None, "edge": None,
                             "american_cost": None, "american_fair": None,
-                            "error": "market not found or no longer open"}
+                            "error": f"not priced: more than {MAX_UNMODELLED} legs outside the model" if skipped
+                                     else "market not found or no longer open"}
                 fairs.append(None)
                 continue
             y = sim.yes(m) if sim is not None else None

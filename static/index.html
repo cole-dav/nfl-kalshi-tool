@@ -3622,8 +3622,10 @@ async function refreshPrices() {
     bbrt.pxNote = null;
   } catch (e) {
     try {
-      const v = await bbFetch('/api/combo/validate', { legs });
-      absorbQuotes(v.legs);
+      for (let i = 0; i < legs.length; i += 25) {  // the server checks at most 25 legs a call
+        const v = await bbFetch('/api/combo/validate', { legs: legs.slice(i, i + 25) });
+        absorbQuotes(v.legs);
+      }
       bbrt.pxNote = `Engine unavailable (${e.message}). Showing Kalshi prices only, no fair values.`;
     } catch (e2) { bbrt.pxNote = 'Price refresh failed: ' + e2.message; }
   }
