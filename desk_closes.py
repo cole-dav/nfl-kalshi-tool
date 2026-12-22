@@ -27,6 +27,7 @@ from kalshi_book import public_get
 LOOKBACK = (2 * 3600, 24 * 3600)    # seconds before kickoff to search; the wider only if the first is empty
 SETTLE = 10 * 60            # wait this long after kickoff before reading it
 PACE = 1.0                  # seconds between Kalshi requests
+MAX_REFUSED = 5
 POLL = 15 * 60
 wake = threading.Event()    # set after an import
 
@@ -120,7 +121,7 @@ def update(now: datetime | None = None) -> tuple[int, int]:
     if not due:
         return 0, 0
     cutoff = datetime.fromisoformat(public_get("/trade-api/v2/historical/cutoff")["market_settled_ts"].replace("Z", "+00:00"))
-    n = 0
+    n = refused = 0             # refused: rate-limited lookups in a row
     for k, ticker in sorted(due, reverse=True):
         time.sleep(PACE)
         try:
@@ -129,14 +130,18 @@ def update(now: datetime | None = None) -> tuple[int, int]:
             if _status(e) == 404:
                 q = None
             elif _status(e) == 429:
-                break           # Kalshi says slow down; the next pass continues
+                refused += 1
+                if refused == MAX_REFUSED:
+                    break       # the next pass continues
+                time.sleep(3 * PACE)
+                continue
             else:
                 print(f"trade desk: closing price request failed ({type(e).__name__})", flush=True)
                 continue
         with desk._db(write=True) as con:
             con.execute("INSERT OR REPLACE INTO closes VALUES (?, ?, ?, ?, ?)",
                         (ticker, k.isoformat(), *((str(q[0]), str(q[1]), q[2]) if q else (None, None, None))))
-        n += 1
+        n, refused = n + 1, 0
     return n, len(due) - n
 
 

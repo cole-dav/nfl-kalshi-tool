@@ -132,3 +132,21 @@ def test_moved_game_is_read_again(kalshi):
     kalshi["live"] = [candle(2 * 86400, "0.60", "0.62")]
     assert cl.update(KICK + timedelta(days=3)) == (1, 0)
     assert td.report()["positions"][0]["close"] == 0.61
+
+
+def test_one_refusal_does_not_stop_the_pass(kalshi, monkeypatch):
+    others = [f"KXNFLSPREAD-26DEC24HOUPHI-PHI{i}" for i in range(3, 10)]
+    bet(*((t, "yes", "0.45", KICK - timedelta(days=1)) for t in others))
+    real, seen = cl.public_get, []
+
+    def flaky(path, params=None):
+        if "candlesticks" in path:
+            seen.append(path)
+            if len(seen) == 1:
+                raise Http(429)
+        return real(path, params)
+    monkeypatch.setattr(cl, "public_get", flaky)
+    assert cl.update(KICK + timedelta(hours=5)) == (6, 1)
+    seen.clear()
+    kalshi["live"] = 429
+    assert cl.update(KICK + timedelta(hours=5)) == (0, 1)
