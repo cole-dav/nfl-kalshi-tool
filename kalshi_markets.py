@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -120,16 +121,22 @@ def _cache_path(name: str) -> str:
 
 
 def _load_json_cache(name: str) -> dict:
-    path = _cache_path(name)
-    if os.path.exists(path):
-        with open(path) as f:
-            return json.load(f)
-    return {}
+    """The cached dict, or {} if it's missing or unreadable (it is refetched)."""
+    try:
+        with open(_cache_path(name)) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _save_json_cache(name: str, data: dict) -> None:
-    with open(_cache_path(name), "w") as f:
+    """Replace the file atomically: readers and a killed process never see half a file."""
+    path = _cache_path(name)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with open(tmp, "w") as f:
         json.dump(data, f)
+    os.replace(tmp, path)
 
 
 @dataclass
