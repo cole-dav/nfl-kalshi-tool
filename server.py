@@ -24,6 +24,8 @@ Serves static/index.html at / and JSON at /api/player?name=<player name>.
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import math
 import os
@@ -270,6 +272,27 @@ def _sanitize(obj):
     return obj
 
 
+_static_files: dict[str, tuple] = {}  # path -> (mtime_ns, size, body, gzipped, etag)
+
+
+def _static_file(path: str) -> tuple[bytes, bytes, str]:
+    """(body, gzipped body, ETag), re-read when the file changes on disk."""
+    st = os.stat(path)
+    hit = _static_files.get(path)
+    if hit is None or hit[:2] != (st.st_mtime_ns, st.st_size):
+        with open(path, "rb") as f:
+            body = f.read()
+        # Weak: the same tag covers both encodings, and Cloudflare re-compresses.
+        etag = f'W/"{hashlib.sha256(body).hexdigest()[:20]}"'
+        hit = _static_files[path] = (st.st_mtime_ns, st.st_size, body, gzip.compress(body, 9, mtime=0), etag)
+    return hit[2:]
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    tags = [t.strip().removeprefix("W/") for t in (if_none_match or "").split(",")]
+    return "*" in tags or etag.removeprefix("W/") in tags
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = SOCKET_TIMEOUT  # applied to the socket by StreamRequestHandler
 
@@ -353,18 +376,34 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(data, cache=CACHE_STALE if age >= ttl else cache,
                         headers={"X-Snapshot-Age": str(int(age))})
 
+    def _accepts_gzip(self) -> bool:
+        for part in (self.headers.get("Accept-Encoding") or "").lower().split(","):
+            name, _, params = part.partition(";")
+            if name.strip() == "gzip":
+                return params.replace(" ", "") not in ("q=0", "q=0.0", "q=0.00", "q=0.000")
+        return False
+
     def _send_file(self, path: str, content_type: str, cache: str = "no-cache"):
+        """no-cache means revalidate, so a repeat visit costs a 304, not the file."""
         try:
-            with open(path, "rb") as f:
-                body = f.read()
+            body, gz, etag = _static_file(path)
         except FileNotFoundError:
             self.send_response(404)
             self.end_headers()
             return
-        self.send_response(200)
+        fresh = _etag_matches(self.headers.get("If-None-Match"), etag)
+        self.send_response(304 if fresh else 200)
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", cache)
+        self.send_header("Vary", "Accept-Encoding")
+        if fresh:
+            self.end_headers()
+            return
+        if self._accepts_gzip():
+            body = gz
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", cache)
         self.end_headers()
         self.wfile.write(body)
 

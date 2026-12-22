@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
+import os
 import socket
 import threading
 from http.server import ThreadingHTTPServer
@@ -74,3 +76,26 @@ def test_stalled_connections_are_dropped(port, monkeypatch, sent):
     with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
         s.sendall(sent)
         assert s.recv(100) == b""  # closed by the server, not hung
+
+
+@pytest.mark.parametrize("path,name", [("/", "index.html"), ("/static/lab.js", "lab.js")])
+def test_static_files_gzip_and_revalidate(port, path, name):
+    with open(os.path.join(server.STATIC_DIR, name), "rb") as f:
+        raw = f.read()
+    status, h, body = request(port, "GET", path)
+    assert (status, body, h["Content-Encoding"]) == (200, raw, None)
+    status, h, body = request(port, "GET", path, headers={"Accept-Encoding": "br, gzip"})
+    assert h["Content-Encoding"] == "gzip" and gzip.decompress(body) == raw and len(body) < len(raw) / 2
+    etag = h["ETag"]
+    for sent in (etag, etag.removeprefix("W/"), f'"other", {etag}'):
+        status, h, body = request(port, "GET", path, headers={"If-None-Match": sent})
+        assert (status, body, h["ETag"]) == (304, b"", etag)
+    assert request(port, "GET", path, headers={"If-None-Match": '"old"'})[0] == 200
+
+
+def test_edited_static_file_is_picked_up(tmp_path):
+    f = tmp_path / "a.js"
+    f.write_text("one")
+    first = server._static_file(str(f))
+    f.write_text("three")
+    assert server._static_file(str(f))[0] == b"three" and server._static_file(str(f))[2] != first[2]
