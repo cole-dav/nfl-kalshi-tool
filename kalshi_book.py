@@ -12,6 +12,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -22,6 +23,14 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, padding
 
 KALSHI_BASE_URL = "https://api.elections.kalshi.com/trade-api/v2"
+
+# Tickers go into URL paths, so anything from a request must match this first
+# ("?limit=1000" or "../x" would otherwise reach a different endpoint).
+_TICKER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}")
+
+
+def valid_ticker(ticker) -> bool:
+    return isinstance(ticker, str) and _TICKER_RE.fullmatch(ticker) is not None
 
 # GET responses are cached to disk for this many seconds so that repeated
 # local dev refreshes (browser reload -> re-fetch same markets) don't re-hit
