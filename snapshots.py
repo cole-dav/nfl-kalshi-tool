@@ -42,7 +42,7 @@ _persist = {"dir": None, "sanitize": None}
 
 
 class _Entry:
-    __slots__ = ("data", "built_at", "ttl", "lock", "refreshing")
+    __slots__ = ("data", "built_at", "ttl", "lock", "refreshing", "wire")
 
     def __init__(self, ttl: float):
         self.data: Any = None
@@ -50,6 +50,7 @@ class _Entry:
         self.ttl = ttl
         self.lock = threading.Lock()
         self.refreshing = False
+        self.wire: tuple[Any, Any] | None = None  # (data it was made from, encoded form)
 
 
 _pages: "OrderedDict[str, _Entry]" = OrderedDict()
@@ -166,8 +167,8 @@ def _background_refresh(key: str, e: _Entry, build: Callable[[], Any]) -> None:
         e.refreshing = False
 
 
-def get(key: str, build: Callable[[], Any], ttl: float) -> Any:
-    """The payload for `key`, building it with `build()` at most once per `ttl`
+def _get(key: str, build: Callable[[], Any], ttl: float) -> tuple[_Entry, Any]:
+    """The entry and payload for `key`, building it with `build()` at most once per `ttl`
     seconds no matter how many callers. Exceptions from a first build propagate
     (and nothing is cached); later failures keep the last good payload."""
     e = _entry(key, ttl)
@@ -179,11 +180,26 @@ def get(key: str, build: Callable[[], Any], ttl: float) -> Any:
         if start:
             threading.Thread(target=_background_refresh, args=(key, e, build), daemon=True,
                              name=f"snapshot:{key[:40]}").start()
-        return e.data
+        return e, e.data
     with e.lock:
         if not e.built_at:
             _build_into(key, e, build)
-        return e.data
+        return e, e.data
+
+
+def get(key: str, build: Callable[[], Any], ttl: float) -> Any:
+    """See _get."""
+    return _get(key, build, ttl)[1]
+
+
+def get_encoded(key: str, build: Callable[[], Any], ttl: float, encode: Callable[[Any], Any]) -> Any:
+    """`encode(payload)` for `key`, kept until the payload is rebuilt, so
+    serving a snapshot again costs no serialization."""
+    e, data = _get(key, build, ttl)
+    wire = e.wire
+    if wire is None or wire[0] is not data:
+        wire = e.wire = (data, encode(data))
+    return wire[1]
 
 
 def refresh(key: str, build: Callable[[], Any], ttl: float) -> None:

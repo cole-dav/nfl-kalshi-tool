@@ -179,6 +179,8 @@ Visitor traffic never fans out to upstream sources:
   - When logged in, the UI asks for `/api/player?...&acct=1`, so the CDN never serves the anonymous copy in place of one with positions.
 - Engine chat spends the operator's Anthropic key. Tunneled visitors get a 403 unless `ENGINE_CHAT_PUBLIC=1`; then it is capped at `ENGINE_CHAT_DAILY_LIMIT` messages per IP per day.
 
+- Request limits (the endpoints are public): bodies up to 256 KB, 25 legs per combo check, 200 per engine pricing call (of which 25 may need their own Kalshi request), game logs for the last 10 seasons. There is no per-visitor rate limit in the app; use a Cloudflare rate limiting rule on `/api/`.
+
 Cloudflare does not cache JSON by default. To let the edge answer most API traffic, add a Cache Rule:
 - Match: hostname is yours and URI path starts with `/api/`.
 - Set "Eligible for cache".

@@ -272,6 +272,25 @@ def _sanitize(obj):
     return obj
 
 
+GZIP_MIN_BYTES = 1024
+
+
+class Encoded:
+    """A JSON body ready to send. Large ones are kept only gzipped: that's
+    what Cloudflare and browsers take, and it keeps the snapshots small."""
+    __slots__ = ("data", "gzipped")
+
+    def __init__(self, payload):
+        body = json.dumps(_sanitize(payload), default=str).encode("utf-8")
+        self.gzipped = len(body) >= GZIP_MIN_BYTES
+        self.data = gzip.compress(body, 5, mtime=0) if self.gzipped else body
+
+
+def _snapshot(key: str, build, ttl: float) -> Encoded:
+    """snap.get for a payload that goes straight to _send_json."""
+    return snap.get_encoded(key, build, ttl, Encoded)
+
+
 _static_files: dict[str, tuple] = {}  # path -> (mtime_ns, size, body, gzipped, etag)
 
 
@@ -354,13 +373,25 @@ class Handler(BaseHTTPRequestHandler):
                 _chat_counts[key] = used + 1
         return True
 
-    def _send_json(self, payload: dict, status: int = 200, set_cookie: str | None = None,
+    def _send_json(self, payload: dict | Encoded, status: int = 200, set_cookie: str | None = None,
                    cache: str = CACHE_PRIVATE, headers: dict | None = None):
-        body = json.dumps(_sanitize(payload), default=str).encode("utf-8")
+        encoding = None
+        if isinstance(payload, Encoded):
+            body = payload.data
+            if payload.gzipped and self._accepts_gzip():
+                encoding = "gzip"
+            elif payload.gzipped:
+                body = gzip.decompress(body)
+        else:
+            body = json.dumps(_sanitize(payload), default=str).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache if status == 200 and set_cookie is None else CACHE_PRIVATE)
+        if isinstance(payload, Encoded):
+            self.send_header("Vary", "Accept-Encoding")
+        if encoding:
+            self.send_header("Content-Encoding", encoding)
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         if set_cookie is not None:
@@ -371,7 +402,7 @@ class Handler(BaseHTTPRequestHandler):
     def _send_snapshot(self, key: str, build, ttl: float, cache: str = CACHE_LIVE):
         """Serve snapshot `key`. X-Snapshot-Age tells the UI how old it is; a
         stale one (rebuilding in the background) gets a short CDN lifetime."""
-        data = snap.get(key, build, ttl)
+        data = _snapshot(key, build, ttl)
         age = snap.age(key) or 0.0
         self._send_json(data, cache=CACHE_STALE if age >= ttl else cache,
                         headers={"X-Snapshot-Age": str(int(age))})
@@ -456,7 +487,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": f"'season' must be within the last {nd.GAME_LOG_SEASONS} seasons"}, status=400)
                 return
             try:
-                data = snap.get(f"gamelog:{gsis_id}:{season}", lambda: {
+                data = _snapshot(f"gamelog:{gsis_id}:{season}", lambda: {
                     "season": season, "games": vi.attach_to_game_log(gsis_id, nd.player_game_log(gsis_id, season))},
                     TTL_STATIC)
                 self._send_json(data, cache=CACHE_SLOW)
@@ -471,7 +502,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": "missing 'team' query param"}, status=400)
                 return
             try:
-                self._send_json(snap.get("videos:" + team, lambda: vi.team_season_videos(
+                self._send_json(_snapshot("videos:" + team, lambda: vi.team_season_videos(
                     nd.kalshi_to_nflverse_team(team)), TTL_STATIC), cache=CACHE_SLOW)
             except Exception as e:
                 traceback.print_exc()
@@ -484,7 +515,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": "'week' must be a number"}, status=400)
                 return
             try:
-                self._send_json(snap.get("videos:reel:" + (wk or "latest"), lambda: vi.week_reel(
+                self._send_json(_snapshot("videos:reel:" + (wk or "latest"), lambda: vi.week_reel(
                     week=int(wk) if wk else None), TTL_STATIC), cache=CACHE_SLOW)
             except Exception as e:
                 traceback.print_exc()
@@ -493,7 +524,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/players":
             try:
-                self._send_json(snap.get("players", lambda: {"players": nd.all_player_names()}, TTL_STATIC),
+                self._send_json(_snapshot("players", lambda: {"players": nd.all_player_names()}, TTL_STATIC),
                                 cache=CACHE_SLOW)
             except Exception as e:
                 traceback.print_exc()
@@ -502,7 +533,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/player_volume":
             try:
-                self._send_json(snap.get("player_volume", pvol.player_volume_cached, TTL_VOLUME), cache=CACHE_LIVE)
+                self._send_json(_snapshot("player_volume", pvol.player_volume_cached, TTL_VOLUME), cache=CACHE_LIVE)
             except Exception as e:
                 traceback.print_exc()
                 self._send_json({"error": f"volume lookup failed: {e}"}, status=502)
@@ -515,7 +546,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": "missing 'name' query param"}, status=400)
                 return
             try:
-                self._send_json(snap.get("news:" + name.lower(), lambda: {
+                self._send_json(_snapshot("news:" + name.lower(), lambda: {
                     "name": name, "items": inj.player_injury_news(name)}, TTL_NEWS), cache=CACHE_SLOW)
             except Exception as e:
                 traceback.print_exc()
@@ -587,7 +618,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": "missing 'team' query param"}, status=400)
                 return
             try:
-                data = snap.get("teamnext:" + team, lambda: {"team": team, "game": wo.find_team_next_game(team)}, TTL_LIVE)
+                data = _snapshot("teamnext:" + team, lambda: {"team": team, "game": wo.find_team_next_game(team)}, TTL_LIVE)
                 self._send_json(data, cache=CACHE_LIVE)
             except Exception as e:
                 traceback.print_exc()
@@ -626,7 +657,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": "missing 'name' query param"}, status=400)
                 return
             try:
-                self._send_json(snap.get(f"ngs:{gsis}:{name.lower()}", lambda: lab.player_ngs(gsis or None, name),
+                self._send_json(_snapshot(f"ngs:{gsis}:{name.lower()}", lambda: lab.player_ngs(gsis or None, name),
                                          TTL_STATIC), cache=CACHE_SLOW)
             except Exception as e:
                 traceback.print_exc()
@@ -680,7 +711,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": "bad 'min_edge' query param"}, status=400)
                 return
             min_edge = round(min_edge, 3)
-            self._engine_call(lambda: snap.get(f"edges:{event}:{kind}:{min_edge}",
+            self._engine_call(lambda: _snapshot(f"edges:{event}:{kind}:{min_edge}",
                                                lambda: engine.edges(event, min_edge, kind), TTL_LIVE),
                               cache=CACHE_LIVE)
             return
@@ -730,7 +761,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         key, build = builds[route]
         try:
-            self._send_json(snap.get(key, build, TTL_STATIC), cache=CACHE_SLOW)
+            self._send_json(_snapshot(key, build, TTL_STATIC), cache=CACHE_SLOW)
         except ValueError as e:
             self._send_json({"error": str(e)}, status=404)
         except Exception as e:

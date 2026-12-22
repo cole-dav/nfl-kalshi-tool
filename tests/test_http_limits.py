@@ -99,3 +99,29 @@ def test_edited_static_file_is_picked_up(tmp_path):
     first = server._static_file(str(f))
     f.write_text("three")
     assert server._static_file(str(f))[0] == b"three" and server._static_file(str(f))[2] != first[2]
+
+
+def test_snapshot_json_is_encoded_once_and_gzipped(port, monkeypatch):
+    payload = {"players": [{"name": f"Player {i}", "x": float("nan")} for i in range(200)]}
+    monkeypatch.setattr(nd, "all_player_names", lambda: payload["players"])
+    encodes = []
+    real = server._sanitize
+    monkeypatch.setattr(server, "_sanitize", lambda o: (encodes.append(1) if o == {"players": payload["players"]}
+                                                        else None) or real(o))
+    want = {"players": [{"name": f"Player {i}", "x": None} for i in range(200)]}
+    status, h, body = request(port, "GET", "/api/players", headers={"Accept-Encoding": "gzip"})
+    assert (status, h["Content-Encoding"], h["Vary"]) == (200, "gzip", "Accept-Encoding")
+    assert h["Cache-Control"] == server.CACHE_SLOW and json.loads(gzip.decompress(body)) == want
+    for headers in ({}, {"Accept-Encoding": "gzip;q=0"}):
+        status, h, body = request(port, "GET", "/api/players", headers=headers)
+        assert h["Content-Encoding"] is None and json.loads(body) == want
+    assert len(encodes) == 1
+
+
+def test_encoded_snapshot_follows_a_rebuild():
+    snap.clear()
+    snap.refresh("k", lambda: "old", 0)
+    assert snap.get_encoded("k", lambda: "old", 60, str.upper) == "OLD"
+    snap.refresh("k", lambda: "new", 0)
+    assert snap.get_encoded("k", lambda: "new", 60, str.upper) == "NEW"
+    snap.clear()
