@@ -532,7 +532,15 @@ GAME_LOG_STAT_COLS = [
 ]
 
 
-def player_log_seasons(rookie_year, max_back: int = 10) -> list[int]:
+GAME_LOG_SEASONS = 10  # how far back game logs go; each season held costs ~35 MB
+
+
+def is_log_season(season: int) -> bool:
+    cur = current_season()
+    return cur - GAME_LOG_SEASONS < season <= cur
+
+
+def player_log_seasons(rookie_year, max_back: int = GAME_LOG_SEASONS) -> list[int]:
     """Seasons worth offering in a player's game log, newest first."""
     cur = current_season()
     try:

@@ -402,6 +402,9 @@ class Handler(BaseHTTPRequestHandler):
             if not gsis_id:
                 self._send_json({"error": "missing 'id' query param"}, status=400)
                 return
+            if not nd.is_log_season(season):  # every season asked for stays in memory
+                self._send_json({"error": f"'season' must be within the last {nd.GAME_LOG_SEASONS} seasons"}, status=400)
+                return
             try:
                 data = snap.get(f"gamelog:{gsis_id}:{season}", lambda: {
                     "season": season, "games": vi.attach_to_game_log(gsis_id, nd.player_game_log(gsis_id, season))},
